@@ -3,7 +3,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/services/auth_service.dart';
-import 'core/services/cobrowse_service.dart';
+import 'core/services/notification_service.dart';
 import 'features/auth/screens/giris_ekrani.dart';
 import 'features/yasli/screens/yasli_ana_sayfa.dart';
 import 'features/akraba/screens/akraba_ana_sayfa.dart';
@@ -17,7 +17,8 @@ void main() async {
         options: const FirebaseOptions(
           apiKey: "AIzaSyAHdmt0aOrCRIlU0rPsRl1JasY9DauJJ8M",
           authDomain: "yakinim-2d372.firebaseapp.com",
-          databaseURL: "https://yakinim-2d372-default-rtdb.europe-west1.firebasedatabase.app",
+          databaseURL:
+              "https://yakinim-2d372-default-rtdb.europe-west1.firebasedatabase.app",
           projectId: "yakinim-2d372",
           storageBucket: "yakinim-2d372.firebasestorage.app",
           messagingSenderId: "775940299164",
@@ -29,9 +30,18 @@ void main() async {
     }
   }
 
-  await CobrowseService.initialize();
+
 
   final kullanici = await AuthService.girisKontrol();
+
+  // Push notification servisini başlat (sadece giriş yapmış kullanıcılar için)
+  if (kullanici != null) {
+    try {
+      await NotificationService.baslat(kullanici['rol']!);
+    } catch (e) {
+      debugPrint('FCM başlatılamadı: $e');
+    }
+  }
 
   runApp(
     ProviderScope(
@@ -58,6 +68,14 @@ class YakinimApp extends StatelessWidget {
 
     return MaterialApp(
       debugShowCheckedModeBanner: false,
+      title: 'Yakınım',
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF4A90D9),
+          brightness: Brightness.dark,
+        ),
+        useMaterial3: true,
+      ),
       home: anaSayfa,
     );
   }

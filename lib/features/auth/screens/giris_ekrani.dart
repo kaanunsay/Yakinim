@@ -1,16 +1,18 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/services/auth_service.dart';
-import '../../yasli/screens/yasli_ana_sayfa.dart';
-import '../../akraba/screens/akraba_ana_sayfa.dart';
+import '../../../core/services/notification_service.dart';
+import '../../yasli/screens/yasli_ana_sayfa.dart' show YasliAnaSayfa, akrabaIsmiProvider;
+import '../../akraba/screens/akraba_ana_sayfa.dart' show AkrabaAnaSayfa, eslesmeKoduProvider, kullaniciIsmiProvider;
 
-class GirisEkrani extends StatefulWidget {
+class GirisEkrani extends ConsumerStatefulWidget {
   const GirisEkrani({super.key});
 
   @override
-  State<GirisEkrani> createState() => _GirisEkraniState();
+  ConsumerState<GirisEkrani> createState() => _GirisEkraniState();
 }
 
-class _GirisEkraniState extends State<GirisEkrani> {
+class _GirisEkraniState extends ConsumerState<GirisEkrani> {
   String? seciliRol; // 'yasli' veya 'akraba'
   final isimController = TextEditingController();
   final kodController = TextEditingController();
@@ -44,6 +46,12 @@ class _GirisEkraniState extends State<GirisEkrani> {
     try {
       if (seciliRol == 'akraba') {
         final kod = await AuthService.akrabaKayit(isimController.text.trim());
+        // FCM hatası kayıt akışını kesmemeli (simülatörde FCM çalışmaz)
+        try {
+          await NotificationService.baslat('akraba');
+        } catch (fcmHata) {
+          debugPrint('FCM başlatılamadı (simülatörde normal): $fcmHata');
+        }
         setState(() {
           olusturulanKod = kod;
           yukleniyor = false;
@@ -61,6 +69,17 @@ class _GirisEkraniState extends State<GirisEkrani> {
           });
           return;
         }
+
+        // FCM hatası kayıt akışını kesmemeli
+        try {
+          await NotificationService.baslat('yasli');
+        } catch (fcmHata) {
+          debugPrint('FCM başlatılamadı (simülatörde normal): $fcmHata');
+        }
+        
+        ref.invalidate(eslesmeKoduProvider);
+        ref.invalidate(kullaniciIsmiProvider);
+        ref.invalidate(akrabaIsmiProvider);
 
         if (mounted) {
           Navigator.pushReplacement(
@@ -89,6 +108,9 @@ class _GirisEkraniState extends State<GirisEkrani> {
                 ? _KodGosterEkrani(
                     kod: olusturulanKod!,
                     onward: () {
+                      ref.invalidate(eslesmeKoduProvider);
+                      ref.invalidate(kullaniciIsmiProvider);
+                      ref.invalidate(akrabaIsmiProvider);
                       Navigator.pushReplacement(
                         context,
                         MaterialPageRoute(
@@ -192,16 +214,16 @@ class _RolKarti extends StatelessWidget {
         width: double.infinity,
         padding: const EdgeInsets.all(24),
         decoration: BoxDecoration(
-          color: renk.withOpacity(0.15),
+          color: renk.withValues(alpha: 0.15),
           borderRadius: BorderRadius.circular(24),
-          border: Border.all(color: renk.withOpacity(0.4), width: 1.5),
+          border: Border.all(color: renk.withValues(alpha: 0.4), width: 1.5),
         ),
         child: Row(
           children: [
             Container(
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: renk.withOpacity(0.2),
+                color: renk.withValues(alpha: 0.2),
                 borderRadius: BorderRadius.circular(16),
               ),
               child: Icon(ikon, color: renk, size: 36),
@@ -405,7 +427,7 @@ class _KodGosterEkrani extends StatelessWidget {
             color: const Color(0xFF16213E),
             borderRadius: BorderRadius.circular(20),
             border: Border.all(
-                color: const Color(0xFF4A90D9).withOpacity(0.4), width: 1.5),
+                color: const Color(0xFF4A90D9).withValues(alpha: 0.4), width: 1.5),
           ),
           child: Text(
             kod,
