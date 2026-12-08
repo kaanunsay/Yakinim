@@ -1,31 +1,17 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'auth_service.dart';
 import 'firebase_service.dart';
-import 'webrtc_service.dart';
 
-/// Arka planda gelen FCM mesajlarını işle (top-level function, zorunlu)
-/// PRD 2.2: FCM Wake-up sinyali geldiğinde yaşlı cihazındaki arka plan dinleyicilerini uyandırır.
+/// Arka planda gelen FCM mesajları (top-level function, zorunlu).
+///
+/// "wake_up" sinyali Android tarafında native `WakeUpReceiver` tarafından
+/// işlenir (uygulamayı öne getirir). Arka plan isolate'ında MethodChannel ve
+/// WebRTC çalışmadığı için burada bilinçli olarak hiçbir iş yapılmaz.
 @pragma('vm:entry-point')
 Future<void> onArkaplanMesaj(RemoteMessage mesaj) async {
-  try {
-    if (Firebase.apps.isEmpty) {
-      await Firebase.initializeApp();
-    }
-    final data = mesaj.data;
-    if (data['type'] == 'wake_up' || data['durum'] == 'baglan') {
-      final kodlar = await AuthService.eslesmeKodlariniAl();
-      if (kodlar.isNotEmpty) {
-        await WebRtcService.korumaServisiBaslat();
-        await WebRtcService.istekleriniDinlemeBaslat(kodlar);
-      }
-    }
-  } catch (e) {
-    debugPrint('FCM wake-up işleme hatası: $e');
-  }
+  debugPrint('📨 Arka plan FCM mesajı: ${mesaj.data['type']}');
 }
 
 class NotificationService {
@@ -33,39 +19,50 @@ class NotificationService {
   static final FlutterLocalNotificationsPlugin _localNotifications =
       FlutterLocalNotificationsPlugin();
 
-  /// Uygulamayı başlatırken bir kez çağır
-  static Future<void> baslat(String rol) async {
-    // Arka plan handler'ı kaydet
-    FirebaseMessaging.onBackgroundMessage(onArkaplanMesaj);
+  static bool _dinleyicilerKuruldu = false;
+  static String? _aktifRol;
 
-    // iOS / Android izin iste
+  /// Uygulamayı başlatırken çağır. Birden fazla çağrılması güvenlidir
+  /// (dinleyiciler yalnızca bir kez kurulur).
+  ///
+  /// Web (akraba tarafı) için push bildirim kullanılmaz: bağlantıyı akraba başlatır.
+  static Future<void> baslat(String rol) async {
+    if (kIsWeb) return;
+    _aktifRol = rol;
+
+    // Android 13+ bildirim izni
     final ayarlar = await _messaging.requestPermission(
       alert: true,
       badge: true,
       sound: true,
     );
+    if (ayarlar.authorizationStatus == AuthorizationStatus.denied) {
+      debugPrint('ℹ️ Bildirim izni reddedildi; wake-up yine de data mesajıyla çalışır.');
+    }
 
-    if (ayarlar.authorizationStatus == AuthorizationStatus.denied) return;
+    if (!_dinleyicilerKuruldu) {
+      _dinleyicilerKuruldu = true;
+      FirebaseMessaging.onBackgroundMessage(onArkaplanMesaj);
+      await _yerelBildirimiKur();
 
-    // Local notification kanalını kur (Android için gerekli)
-    await _yerelBildirimiKur();
+      // Token yenilendiğinde güncelle
+      _messaging.onTokenRefresh.listen((yeniToken) {
+        final r = _aktifRol;
+        if (r == null) return;
+        FirebaseService.fcmTokenKaydet(yeniToken, r)
+            .catchError((Object e) => debugPrint('FCM token kaydı: $e'));
+      });
+
+      // Uygulama ön plandayken gelen mesajları göster
+      FirebaseMessaging.onMessage.listen(_onMesajAl);
+      FirebaseMessaging.onMessageOpenedApp.listen(_onBildirimeTiklandi);
+    }
 
     // FCM token al ve Firebase'e kaydet
-    final token = await _messaging.getToken();
+    final token = await _messaging.getToken().timeout(const Duration(seconds: 20));
     if (token != null) {
       await FirebaseService.fcmTokenKaydet(token, rol);
     }
-
-    // Token yenilendiğinde güncelle
-    _messaging.onTokenRefresh.listen((yeniToken) {
-      FirebaseService.fcmTokenKaydet(yeniToken, rol);
-    });
-
-    // Uygulama ön plandayken gelen mesajları göster
-    FirebaseMessaging.onMessage.listen(_onMesajAl);
-
-    // Bildirime tıklanınca (uygulama arka planda ama kapalı değil)
-    FirebaseMessaging.onMessageOpenedApp.listen(_onBildirimeTiklandi);
   }
 
   static Future<void> _yerelBildirimiKur() async {
