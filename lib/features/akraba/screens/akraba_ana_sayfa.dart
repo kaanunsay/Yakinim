@@ -618,6 +618,16 @@ class _BaglantiKartiState extends State<_BaglantiKarti> {
       // Geri dönünce isteği temizle ve bağlantı geçmişini yenile
       await FirebaseService.baglantiIstegiIptal(widget.eslesmeKodu);
       widget.onOturumBitti?.call();
+    } catch (e) {
+      Guvenli.logla('akraba _baglan', e);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Bağlantı kurulamadı. İnternetinizi kontrol edip tekrar deneyin.'),
+            backgroundColor: Color(0xFFFF6F00),
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _baglaniliyor = false);
     }
