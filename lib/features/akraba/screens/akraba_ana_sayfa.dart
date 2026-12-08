@@ -4,10 +4,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:share_plus/share_plus.dart';
 import 'remote_control_screen.dart';
+import '../../../core/models/kullanici_model.dart';
 import '../../../core/services/firebase_service.dart';
 import '../../../core/services/auth_service.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../auth/screens/giris_ekrani.dart';
+
+// ─── Providers ─────────────────────────────────────────────────────────────────
 
 final kullaniciIsmiProvider = FutureProvider<String>((ref) async {
   final prefs = await SharedPreferences.getInstance();
@@ -19,17 +22,32 @@ final eslesmeKoduProvider = FutureProvider<String>((ref) async {
   return prefs.getString(AppConstants.prefEslesmeKodu) ?? '';
 });
 
+/// Yakının eşleştiği tüm yaşlı kodları listesi
+final akrabaYasliKodlariProvider = FutureProvider<List<String>>((ref) {
+  return AuthService.eslesmeKodlariniAl();
+});
+
 final yasliVarMiProvider = StreamProvider<bool>((ref) {
   final kodAsync = ref.watch(eslesmeKoduProvider);
   final kod = kodAsync.valueOrNull ?? '';
   return FirebaseService.yasliVarMiStream(kod);
 });
 
-final cagriDetayProvider = StreamProvider<Map<String, dynamic>?>((ref) {
+final bagliYasliModelProvider = StreamProvider<KullaniciModel?>((ref) {
   final kodAsync = ref.watch(eslesmeKoduProvider);
   final kod = kodAsync.valueOrNull ?? '';
-  return FirebaseService.cagriDetayDinle(kod);
+  return FirebaseService.bagliYasliModelStream(kod);
 });
+
+/// Aktif yaşlı kodu için son bağlantı geçmişi (Audit Log)
+final akrabaBaglantiGecmisiProvider =
+    FutureProvider<List<BaglantiGecmisiModel>>((ref) async {
+  final kod = await ref.watch(eslesmeKoduProvider.future);
+  if (kod.isEmpty) return [];
+  return FirebaseService.baglantiGecmisiAl([kod]);
+});
+
+// ─── Ana Sayfa ─────────────────────────────────────────────────────────────────
 
 class AkrabaAnaSayfa extends ConsumerWidget {
   const AkrabaAnaSayfa({super.key});
@@ -38,8 +56,10 @@ class AkrabaAnaSayfa extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final kullaniciIsmi = ref.watch(kullaniciIsmiProvider);
     final eslesmeKodu = ref.watch(eslesmeKoduProvider);
+    final yasliKodlariAsync = ref.watch(akrabaYasliKodlariProvider);
     final isim = kullaniciIsmi.value ?? 'Akraba';
     final kod = eslesmeKodu.value ?? '';
+    final yasliKodlari = yasliKodlariAsync.valueOrNull ?? [];
 
     return Scaffold(
       backgroundColor: const Color(0xFF1A1A2E),
@@ -74,19 +94,154 @@ class AkrabaAnaSayfa extends ConsumerWidget {
                       ),
                     ],
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.logout_rounded,
-                        color: Color(0xFF444466), size: 28),
-                    tooltip: 'Çıkış Yap',
-                    onPressed: () => _cikisYap(context),
+                  Row(
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.person_add_alt_1_rounded,
+                            color: Color(0xFF4A90D9), size: 26),
+                        tooltip: 'Yeni Yaşlı Ekle',
+                        onPressed: () => _yeniYasliEkleDialog(context, ref),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.logout_rounded,
+                            color: Color(0xFF444466), size: 28),
+                        tooltip: 'Çıkış Yap',
+                        onPressed: () => _cikisYap(context),
+                      ),
+                    ],
                   ),
                 ],
               ),
-              const Spacer(),
-              _AkrabaIcerik(isim: isim, eslesmeKodu: kod),
-              const Spacer(),
+
+              // Çoklu yaşlı profili seçici (birden fazla kod varsa gösterilir)
+              if (yasliKodlari.length > 1) ...[
+                const SizedBox(height: 16),
+                SizedBox(
+                  height: 38,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: yasliKodlari.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 8),
+                    itemBuilder: (ctx, i) {
+                      final k = yasliKodlari[i];
+                      final secili = k == kod;
+                      return ChoiceChip(
+                        label: Text('Cihaz: $k'),
+                        selected: secili,
+                        selectedColor: const Color(0xFF4A90D9),
+                        backgroundColor: const Color(0xFF16213E),
+                        labelStyle: TextStyle(
+                          color: Colors.white,
+                          fontWeight:
+                              secili ? FontWeight.bold : FontWeight.normal,
+                        ),
+                        onSelected: (_) async {
+                          await AuthService.aktifEslesmeKodunuSec(k);
+                          ref.invalidate(eslesmeKoduProvider);
+                          ref.invalidate(yasliVarMiProvider);
+                          ref.invalidate(bagliYasliModelProvider);
+                          ref.invalidate(akrabaBaglantiGecmisiProvider);
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ],
+
+              const SizedBox(height: 20),
+              Expanded(
+                child: SingleChildScrollView(
+                  child: Column(
+                    children: [
+                      _AkrabaIcerik(isim: isim, eslesmeKodu: kod),
+                    ],
+                  ),
+                ),
+              ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _yeniYasliEkleDialog(BuildContext context, WidgetRef ref) async {
+    final ctrl = TextEditingController();
+    String? hata;
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setStateDialog) => AlertDialog(
+          backgroundColor: const Color(0xFF16213E),
+          title: const Text(
+            'Yeni Yaşlı Cihazı Ekle',
+            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Yaşlı yakınınızın ekranındaki 6 haneli Cihaz Eşleştirme Kodunu girin.',
+                style: TextStyle(color: Color(0xFF8899BB), fontSize: 14),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: ctrl,
+                keyboardType: TextInputType.number,
+                maxLength: 6,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 22,
+                  letterSpacing: 6,
+                  fontWeight: FontWeight.bold,
+                ),
+                decoration: InputDecoration(
+                  hintText: '000000',
+                  counterText: '',
+                  errorText: hata,
+                  filled: true,
+                  fillColor: Colors.white.withValues(alpha: 0.06),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('İptal',
+                  style: TextStyle(color: Color(0xFF888899))),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF4A90D9),
+              ),
+              onPressed: () async {
+                final girilen = ctrl.text.trim();
+                if (girilen.length != 6) {
+                  setStateDialog(() => hata = '6 haneli kod girin');
+                  return;
+                }
+                final ok = await AuthService.akrabaYasliKoduIleEsles(girilen);
+                if (ok) {
+                  ref.invalidate(eslesmeKoduProvider);
+                  ref.invalidate(akrabaYasliKodlariProvider);
+                  ref.invalidate(yasliVarMiProvider);
+                  ref.invalidate(bagliYasliModelProvider);
+                  if (ctx.mounted) Navigator.pop(ctx);
+                } else {
+                  setStateDialog(
+                      () => hata = 'Bu kodla kayıtlı yaşlı cihazı bulunamadı');
+                }
+              },
+              child: const Text('Eşleş',
+                  style: TextStyle(color: Colors.white)),
+            ),
+          ],
         ),
       ),
     );
@@ -131,6 +286,8 @@ class AkrabaAnaSayfa extends ConsumerWidget {
   }
 }
 
+// ─── İçerik ────────────────────────────────────────────────────────────────────
+
 class _AkrabaIcerik extends ConsumerWidget {
   final String isim;
   final String eslesmeKodu;
@@ -147,7 +304,10 @@ class _AkrabaIcerik extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final yasliVarMi = ref.watch(yasliVarMiProvider);
-    final cagriDetay = ref.watch(cagriDetayProvider);
+    final yasliModelAsync = ref.watch(bagliYasliModelProvider);
+    final gecmisAsync = ref.watch(akrabaBaglantiGecmisiProvider);
+    final yasliModel = yasliModelAsync.valueOrNull;
+    final gecmis = gecmisAsync.valueOrNull ?? [];
 
     return yasliVarMi.when(
       data: (varMi) {
@@ -155,71 +315,122 @@ class _AkrabaIcerik extends ConsumerWidget {
           return _YasliYokEkrani(
             eslesmeKodu: eslesmeKodu,
             onPaylasit: _koduPaylasit,
+            onYasliKoduEslesildi: () {
+              ref.invalidate(eslesmeKoduProvider);
+              ref.invalidate(akrabaYasliKodlariProvider);
+              ref.invalidate(yasliVarMiProvider);
+              ref.invalidate(bagliYasliModelProvider);
+              ref.invalidate(akrabaBaglantiGecmisiProvider);
+            },
           );
         }
-        return cagriDetay.when(
-          data: (detay) {
-            final tehlikeVarMi =
-                (detay?[AppConstants.cagriDurumuKey] as bool?) ?? false;
-            return _DurumKarti(
-              tehlikeVarMi: tehlikeVarMi,
+        return Column(
+          children: [
+            _BaglantiKarti(
               eslesmeKodu: eslesmeKodu,
-            );
-          },
-          loading: () =>
-              const CircularProgressIndicator(color: Color(0xFF4A90D9)),
-          error: (e, _) => const Text('Bağlantı hatası',
-              style: TextStyle(color: Colors.white)),
+              yasliModel: yasliModel,
+              onOturumBitti: () => ref.invalidate(akrabaBaglantiGecmisiProvider),
+            ),
+            if (gecmis.isNotEmpty) ...[
+              const SizedBox(height: 20),
+              _AkrabaBaglantiGecmisiKarti(gecmis: gecmis),
+            ],
+          ],
         );
       },
       loading: () =>
-          const CircularProgressIndicator(color: Color(0xFF4A90D9)),
-      error: (e, _) =>
-          const Text('Hata oluştu', style: TextStyle(color: Colors.white)),
+          const Center(child: CircularProgressIndicator(color: Color(0xFF4A90D9))),
+      error: (e, _) => const Text('Bağlantı hatası',
+          style: TextStyle(color: Colors.white)),
     );
   }
 }
 
-class _YasliYokEkrani extends StatelessWidget {
+// ─── Yaşlı Yok Ekranı ──────────────────────────────────────────────────────────
+
+class _YasliYokEkrani extends StatefulWidget {
   final String eslesmeKodu;
   final VoidCallback onPaylasit;
+  final VoidCallback onYasliKoduEslesildi;
 
   const _YasliYokEkrani({
     required this.eslesmeKodu,
     required this.onPaylasit,
+    required this.onYasliKoduEslesildi,
   });
+
+  @override
+  State<_YasliYokEkrani> createState() => _YasliYokEkraniState();
+}
+
+class _YasliYokEkraniState extends State<_YasliYokEkrani> {
+  final _yasliKodCtrl = TextEditingController();
+  bool _eslesiyor = false;
+  String? _hata;
+
+  @override
+  void dispose() {
+    _yasliKodCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _yasliKoduIleBaglan() async {
+    final kod = _yasliKodCtrl.text.trim();
+    if (kod.length != 6) {
+      setState(() => _hata = 'Lütfen 6 haneli yaşlı cihaz kodunu girin.');
+      return;
+    }
+
+    setState(() {
+      _eslesiyor = true;
+      _hata = null;
+    });
+
+    final ok = await AuthService.akrabaYasliKoduIleEsles(kod);
+    if (!mounted) return;
+
+    if (ok) {
+      widget.onYasliKoduEslesildi();
+    } else {
+      setState(() {
+        _hata = 'Bu kodla kayıtlı yaşlı cihazı bulunamadı.';
+        _eslesiyor = false;
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(32),
+      padding: const EdgeInsets.all(26),
       decoration: BoxDecoration(
         color: const Color(0xFF16213E),
         borderRadius: BorderRadius.circular(32),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.1), width: 1.5),
+        border: Border.all(
+            color: Colors.white.withValues(alpha: 0.1), width: 1.5),
       ),
       child: Column(
         children: [
           Icon(Icons.person_search_rounded,
-              size: 80, color: Colors.white.withValues(alpha: 0.3)),
-          const SizedBox(height: 20),
+              size: 64, color: Colors.white.withValues(alpha: 0.3)),
+          const SizedBox(height: 16),
           const Text(
             'Bağlı yakınınız yok',
             style: TextStyle(
                 fontSize: 22, fontWeight: FontWeight.bold, color: Colors.white),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
           Text(
-            'Yakınınıza eşleşme kodunu verin.\nKodu girdiklerinde burada görünecekler.',
+            'Yakınınıza aşağıdaki kodu verin veya yaşlı cihazındaki 6 haneli kodu buraya girin.',
             style: TextStyle(
-                fontSize: 15, color: Colors.white.withValues(alpha: 0.5)),
+                fontSize: 14, color: Colors.white.withValues(alpha: 0.55)),
             textAlign: TextAlign.center,
           ),
-          if (eslesmeKodu.isNotEmpty) ...[
-            const SizedBox(height: 24),
+          if (widget.eslesmeKodu.isNotEmpty) ...[
+            const SizedBox(height: 18),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
               decoration: BoxDecoration(
                 color: const Color(0xFF4A90D9).withValues(alpha: 0.15),
                 borderRadius: BorderRadius.circular(16),
@@ -227,35 +438,101 @@ class _YasliYokEkrani extends StatelessWidget {
                     color: const Color(0xFF4A90D9).withValues(alpha: 0.4)),
               ),
               child: Text(
-                eslesmeKodu,
+                widget.eslesmeKodu,
                 style: const TextStyle(
-                  fontSize: 36,
+                  fontSize: 32,
                   fontWeight: FontWeight.bold,
                   color: Color(0xFF4A90D9),
                   letterSpacing: 6,
                 ),
               ),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF4A90D9),
-                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  padding: const EdgeInsets.symmetric(vertical: 12),
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(16)),
                 ),
-                onPressed: onPaylasit,
+                onPressed: widget.onPaylasit,
                 icon: const Icon(Icons.share_rounded, color: Colors.white),
                 label: const Text(
                   'Kodu Paylaş',
                   style: TextStyle(
-                      fontSize: 16,
+                      fontSize: 15,
                       fontWeight: FontWeight.bold,
                       color: Colors.white),
                 ),
               ),
+            ),
+          ],
+          const SizedBox(height: 18),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _yasliKodCtrl,
+                  keyboardType: TextInputType.number,
+                  maxLength: 6,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 18,
+                    letterSpacing: 4,
+                    fontWeight: FontWeight.bold,
+                  ),
+                  decoration: InputDecoration(
+                    hintText: 'Yaşlı Kodu (6 hane)',
+                    hintStyle: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.3),
+                      fontSize: 13,
+                      letterSpacing: 1,
+                    ),
+                    counterText: '',
+                    filled: true,
+                    fillColor: Colors.white.withValues(alpha: 0.05),
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 12),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              SizedBox(
+                height: 48,
+                child: ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF4CAF50),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12)),
+                  ),
+                  onPressed: _eslesiyor ? null : _yasliKoduIleBaglan,
+                  child: _eslesiyor
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                              color: Colors.white, strokeWidth: 2),
+                        )
+                      : const Text(
+                          'Eşleş',
+                          style: TextStyle(
+                              color: Colors.white, fontWeight: FontWeight.bold),
+                        ),
+                ),
+              ),
+            ],
+          ),
+          if (_hata != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _hata!,
+              style: const TextStyle(color: Color(0xFFE53935), fontSize: 12),
             ),
           ],
         ],
@@ -264,120 +541,188 @@ class _YasliYokEkrani extends StatelessWidget {
   }
 }
 
-class _DurumKarti extends StatefulWidget {
-  final bool tehlikeVarMi;
-  final String eslesmeKodu;
+// ─── Bağlantı Kartı (Yaşlı bağlıyken gösterilir — Zero-Friction Reconnect) ────
 
-  const _DurumKarti({
-    required this.tehlikeVarMi,
+class _BaglantiKarti extends StatefulWidget {
+  final String eslesmeKodu;
+  final KullaniciModel? yasliModel;
+  final VoidCallback? onOturumBitti;
+
+  const _BaglantiKarti({
     required this.eslesmeKodu,
+    required this.yasliModel,
+    this.onOturumBitti,
   });
 
   @override
-  State<_DurumKarti> createState() => _DurumKartiState();
+  State<_BaglantiKarti> createState() => _BaglantiKartiState();
 }
 
-class _DurumKartiState extends State<_DurumKarti> {
-  bool _istekGonderiliyor = false;
+class _BaglantiKartiState extends State<_BaglantiKarti> {
+  bool _baglaniliyor = false;
 
-  /// Akraba "Uzaktan Kontrol Aç" butonuna basınca:
-  /// 1. Firebase'e bağlantı isteği yaz
-  /// 2. Yaşlının offer'ını bekleyerek RemoteControlScreen'e git
-  Future<void> _uzaktanKontrolAc(BuildContext context) async {
-    if (_istekGonderiliyor) return;
+  /// Akraba "Ekranı Gör / Bağlan" butonuna basınca:
+  /// 1. Firebase'e trusted token ve sessionId içeren bağlantı isteği yaz (yaşlı arka planda dinliyor)
+  /// 2. RemoteControlScreen'e git (yaşlı onayı gerekmeden ekran paylaşımı başlar)
+  Future<void> _baglan(BuildContext context) async {
+    if (_baglaniliyor) return;
     HapticFeedback.mediumImpact();
-
-    setState(() => _istekGonderiliyor = true);
+    setState(() => _baglaniliyor = true);
 
     try {
-      // Firebase'e bağlantı isteği gönder (yaşlı bunu dinliyor)
-      await FirebaseService.baglantiIstegiGonder(widget.eslesmeKodu);
+      final sessionId =
+          await FirebaseService.baglantiIstegiGonder(widget.eslesmeKodu);
 
       if (!context.mounted) return;
 
-      // RemoteControlScreen'e geç — ekran içinde offer beklenecek
       await Navigator.push(
         context,
         MaterialPageRoute(
-          builder: (_) =>
-              RemoteControlScreen(eslesmeKodu: widget.eslesmeKodu),
+          builder: (_) => RemoteControlScreen(
+            eslesmeKodu: widget.eslesmeKodu,
+            sessionId: sessionId,
+            ilkYasliModel: widget.yasliModel,
+          ),
         ),
       );
 
-      // Geri dönünce isteği temizle
+      // Geri dönünce isteği temizle ve bağlantı geçmişini yenile
       await FirebaseService.baglantiIstegiIptal(widget.eslesmeKodu);
+      widget.onOturumBitti?.call();
     } finally {
-      if (mounted) setState(() => _istekGonderiliyor = false);
+      if (mounted) setState(() => _baglaniliyor = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    const tehlikeRenk = Color(0xFFE53935);
-    const guvenliRenk = Color(0xFF4A90D9);
-    final aktifRenk = widget.tehlikeVarMi ? tehlikeRenk : guvenliRenk;
+    final yasliIsmi = widget.yasliModel?.isim ?? 'Yakınınız';
+    final pil = widget.yasliModel?.pilSeviyesi;
+    final sarj = widget.yasliModel?.sarjOluyor == true;
+    final cevrimici = widget.yasliModel?.cevrimici ?? true;
 
     return Column(
       children: [
-        // Durum kartı
-        AnimatedContainer(
-          duration: const Duration(milliseconds: 400),
-          width: double.infinity,
-          padding: const EdgeInsets.all(32),
-          decoration: BoxDecoration(
-            color: aktifRenk.withValues(alpha: 0.15),
-            borderRadius: BorderRadius.circular(32),
-            border:
-                Border.all(color: aktifRenk.withValues(alpha: 0.4), width: 1.5),
-          ),
-          child: Column(
-            children: [
-              Icon(
-                widget.tehlikeVarMi
-                    ? Icons.warning_amber_rounded
-                    : Icons.check_circle_outline,
-                size: 100,
-                color: aktifRenk,
-              ),
-              const SizedBox(height: 20),
-              Text(
-                widget.tehlikeVarMi ? 'ACİL DURUM!' : 'Her Şey Yolunda',
-                style: TextStyle(
-                    fontSize: 26,
-                    fontWeight: FontWeight.bold,
-                    color: aktifRenk),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                widget.tehlikeVarMi
-                    ? 'Yakınınız yardım bekliyor!'
-                    : 'Yakınınız güvende.',
-                style: TextStyle(
-                    fontSize: 16,
-                    color: Colors.white.withValues(alpha: 0.6)),
-                textAlign: TextAlign.center,
-              ),
-            ],
+        // Durum kartı — yaşlı bağlı (Zero-Friction Trusted Profile)
+        GestureDetector(
+          onTap: _baglaniliyor ? null : () => _baglan(context),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 400),
+            width: double.infinity,
+            padding: const EdgeInsets.all(32),
+            decoration: BoxDecoration(
+              color: const Color(0xFF4A90D9).withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(32),
+              border: Border.all(
+                  color: const Color(0xFF4A90D9).withValues(alpha: 0.35),
+                  width: 1.5),
+            ),
+            child: Column(
+              children: [
+                const Icon(
+                  Icons.shield_rounded,
+                  size: 88,
+                  color: Color(0xFF4A90D9),
+                ),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: (cevrimici
+                                ? const Color(0xFF4CAF50)
+                                : const Color(0xFFFF6F00))
+                            .withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Text(
+                        cevrimici
+                            ? '● Çevrimiçi (Onaysız Tek Tıkla Bağlantı)'
+                            : '● Arka Plan Beklemede (Wake-up Aktif)',
+                        style: TextStyle(
+                          color: cevrimici
+                              ? const Color(0xFF4CAF50)
+                              : const Color(0xFFFF6F00),
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                    if (pil != null)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              sarj
+                                  ? Icons.battery_charging_full_rounded
+                                  : Icons.battery_std_rounded,
+                              color: pil < 20
+                                  ? const Color(0xFFE53935)
+                                  : const Color(0xFF4CAF50),
+                              size: 15,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '%$pil',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  '$yasliIsmi Bağlı',
+                  style: const TextStyle(
+                      fontSize: 26,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.white),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Yaşlı yakınınızın tekrar kod söylemesine veya onay vermesine gerek kalmadan tek tıkla bağlanabilirsiniz.',
+                  style: TextStyle(
+                      fontSize: 15,
+                      color: Color(0xFF8899BB)),
+                  textAlign: TextAlign.center,
+                ),
+              ],
+            ),
           ),
         ),
 
         const SizedBox(height: 24),
 
-        // Uzaktan Kontrol Butonu — her zaman görünür
+        // Bağlan butonu — her zaman aktif
         SizedBox(
           width: double.infinity,
           height: 64,
           child: ElevatedButton.icon(
             style: ElevatedButton.styleFrom(
-              backgroundColor: widget.tehlikeVarMi ? tehlikeRenk : guvenliRenk,
+              backgroundColor: const Color(0xFF4A90D9),
               shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(20)),
             ),
-            onPressed: _istekGonderiliyor
-                ? null
-                : () => _uzaktanKontrolAc(context),
-            icon: _istekGonderiliyor
+            onPressed: _baglaniliyor ? null : () => _baglan(context),
+            icon: _baglaniliyor
                 ? const SizedBox(
                     width: 22,
                     height: 22,
@@ -386,41 +731,87 @@ class _DurumKartiState extends State<_DurumKarti> {
                   )
                 : const Icon(Icons.screen_share_rounded,
                     color: Colors.white, size: 26),
-            label: Text(
-              widget.tehlikeVarMi
-                  ? 'EKRANI GÖR VE YARDIM ET'
-                  : 'Uzaktan Kontrol Aç',
-              style: const TextStyle(
+            label: const Text(
+              'Ekranı Gör / Bağlan',
+              style: TextStyle(
                   fontSize: 17,
                   fontWeight: FontWeight.bold,
                   color: Colors.white),
             ),
           ),
         ),
+      ],
+    );
+  }
+}
 
-        if (widget.tehlikeVarMi) ...[
-          const SizedBox(height: 16),
-          SizedBox(
-            width: double.infinity,
-            height: 56,
-            child: ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.white.withValues(alpha: 0.1),
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(20)),
-              ),
-              onPressed: () async => await FirebaseService.sorunCozuldu(),
-              child: const Text(
-                'Sorun Çözüldü, Sıfırla',
+class _AkrabaBaglantiGecmisiKarti extends StatelessWidget {
+  final List<BaglantiGecmisiModel> gecmis;
+  const _AkrabaBaglantiGecmisiKarti({required this.gecmis});
+
+  String _zamanFormatla(int ts) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(ts);
+    final gun = dt.day.toString().padLeft(2, '0');
+    final ay = dt.month.toString().padLeft(2, '0');
+    final saat = dt.hour.toString().padLeft(2, '0');
+    final dk = dt.minute.toString().padLeft(2, '0');
+    return '$gun.$ay.${dt.year} $saat:$dk';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: const Color(0xFF16213E),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.history_rounded, color: Color(0xFF4A90D9), size: 18),
+              SizedBox(width: 8),
+              Text(
+                'Son Bağlantılar',
                 style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.white),
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          for (final item in gecmis)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    item.relativeName,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13,
+                    ),
+                  ),
+                  Text(
+                    _zamanFormatla(item.timestamp),
+                    style: const TextStyle(
+                      color: Color(0xFF8899BB),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
               ),
             ),
-          ),
         ],
-      ],
+      ),
     );
   }
 }

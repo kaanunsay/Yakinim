@@ -1,13 +1,31 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'auth_service.dart';
 import 'firebase_service.dart';
+import 'webrtc_service.dart';
 
 /// Arka planda gelen FCM mesajlarını işle (top-level function, zorunlu)
+/// PRD 2.2: FCM Wake-up sinyali geldiğinde yaşlı cihazındaki arka plan dinleyicilerini uyandırır.
 @pragma('vm:entry-point')
 Future<void> onArkaplanMesaj(RemoteMessage mesaj) async {
-  // Firebase arka planda mesajı zaten gösterir, burada ek işlem yapılabilir
+  try {
+    if (Firebase.apps.isEmpty) {
+      await Firebase.initializeApp();
+    }
+    final data = mesaj.data;
+    if (data['type'] == 'wake_up' || data['durum'] == 'baglan') {
+      final kodlar = await AuthService.eslesmeKodlariniAl();
+      if (kodlar.isNotEmpty) {
+        await WebRtcService.korumaServisiBaslat();
+        await WebRtcService.istekleriniDinlemeBaslat(kodlar);
+      }
+    }
+  } catch (e) {
+    debugPrint('FCM wake-up işleme hatası: $e');
+  }
 }
 
 class NotificationService {

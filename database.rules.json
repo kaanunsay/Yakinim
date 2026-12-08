@@ -1,0 +1,49 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "pairings": {
+      "$elderId": {
+        "$relativeId": {
+          ".read": "data.child('elderId').val() === $elderId && data.child('relativeId').val() === $relativeId",
+          ".write": "!data.exists() || (newData.child('trustedToken').isString() && newData.child('trustedToken').val().length >= 16)",
+          ".validate": "newData.hasChildren(['elderId', 'relativeId', 'pairingCode', 'trustedToken'])"
+        }
+      }
+    },
+    "kullanicilar": {
+      "$eslesmeKodu": {
+        "akraba": {
+          ".read": "$eslesmeKodu.length === 6",
+          ".write": "$eslesmeKodu.length === 6"
+        },
+        "yasli": {
+          ".read": "$eslesmeKodu.length === 6",
+          ".write": "$eslesmeKodu.length === 6"
+        },
+        "trusted_pairings": {
+          "$relativeId": {
+            ".read": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() || root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()",
+            ".write": "newData.hasChildren(['elderId', 'relativeId', 'trustedToken'])"
+          }
+        },
+        "istek": {
+          ".read": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() && root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()",
+          ".write": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() && root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists() && (!newData.exists() || !root.child('kullanicilar').child($eslesmeKodu).child('trusted_pairings').exists() || root.child('kullanicilar').child($eslesmeKodu).child('trusted_pairings').child(newData.child('relativeId').val()).child('trustedToken').val() === newData.child('trustedToken').val())",
+          ".validate": "!newData.exists() || (newData.hasChildren(['durum', 'relativeId', 'trustedToken']) && newData.child('durum').isString())"
+        },
+        "webrtc": {
+          ".read": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() && root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()",
+          ".write": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() && root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()"
+        },
+        "gecmis": {
+          ".read": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() || root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()",
+          ".write": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() && root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()",
+          "$logId": {
+            ".validate": "newData.hasChildren(['relativeName', 'pairingCode', 'timestamp'])"
+          }
+        }
+      }
+    }
+  }
+}

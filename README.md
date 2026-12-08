@@ -1,119 +1,39 @@
-📱 Yakınım
-Yakınım, yaşlı ve engelli bireylerin dijital dünyada kaybolmadan yardım alabilmesini sağlayan bir mobil uygulamadır. Tek bir butona basarak yakınlarını çağırabilir, yakınları ise uzaktan ekranı görerek veya kontrol ederek yardım edebilir.
+# 📱 Yakınım
 
-🎯 Ne İşe Yarar?
-Düşünün: Yaşlı bir aile üyeniz telefonda bir uygulamayı kullanamıyor, bir formu dolduramıyor ya da bir ayarı bulamıyor. Normalde ya yanına gitmek ya da telefonda uzun uzun anlatmak gerekiyor.
-Yakınım ile:
+**Yakınım**, yaşlı bireylerin (Host / Yaşlı Modu) Android telefonlarına, önceden yetkilendirilmiş aile bireylerinin (Client / Yakın Modu) daha sonra tekrar kod veya ekran onayı gerektirmeden (**Zero-Friction Reconnect**) uzaktan bağlanarak ekranı canlı görmesini ve dokunma/kaydırma/klavye komutlarıyla telefonu tam kontrol etmesini sağlayan Flutter tabanlı bir uzaktan destek platformudur.
 
-Yaşlı kişi tek bir butona basar
-Yakını anında haberdar olur
-Yakını, yaşlının ekranını canlı olarak görür
-Ekranda lazer işaretçi ile "şu butona bas" diyebilir
-Android cihazlarda ise tamamen uzaktan kontrol edebilir
+## 🎯 Temel Özellikler
 
+- **Tek Seferlik Eşleştirme ve Kurulum:** 6 haneli çift yönlü eşleşme kodu ile `pairings/{elderId}/{relativeId}` altında kalıcı güven ilişkisi (`trustedToken`) kurulur. Yaşlı cihazında `AccessibilityService`, `SYSTEM_ALERT_WINDOW`, `IGNORE_BATTERY_OPTIMIZATIONS` ve kalıcı koruma servisi kurulum sihirbazı ile bir kez etkinleştirilir.
+- **Onaysız / Tek Tıkla Bağlantı (Zero-Friction Reconnect):** İlk eşleşme sonrası yakın, kendi uygulamasından yaşlının profiline tıkladığında yaşlının tekrar kod vermesine veya onay basmasına gerek kalmadan WebRTC ekran akışı ve uzaktan kontrol başlar.
+- **Düşük Gecikmeli WebRTC + Tam Uzaktan Kontrol:**
+  - `flutter_webrtc` ile P2P ekran akışı (`SD` 480x864 @ 300kbps / `HD` 720x1280 @ 800kbps), canlı `ping/pong` RTT (`ms`) ölçümü, oturum (`sessionId`) doğrulaması ve kopmalarda ICE Restart + otomatik yeniden bağlanma.
+  - `RTCDataChannel` + Android `AccessibilityService` (`RemoteControlService.kt`) ile normalize koordinatlarla `tap`, `double_tap`, `long_tap`, `swipe`, 4 yönlü hızlı `scroll`, `text` (uzaktan klavye) ve sistem tuşları (`back`, `home`, `recents`, `notifications`, `quick_settings`, `volume_up`, `volume_down`, `lock_screen`).
+- **Arka Plan Dayanıklılığı & Şeffaflık:** `"Yakınım Koruma Aktif"` kalıcı Foreground Service (`ScreenCaptureService.kt`), cihaz açılışında otomatik başlatma (`BootReceiver.kt`), canlı pil/çevrimiçi telemetrisi, bağlantı geçmişi (Audit Log) ve yaşlı ekranında anlık **"Durdur"** güvenlik butonu.
+- **Çoklu Eşleştirme:** Bir yaşlı birden fazla yakınla eşleşebilir ve yetkilerini yönetebilir; bir yakın birden fazla yaşlı profilini (Anne, Baba vb.) ekleyip tek ekrandan yönetebilir.
 
-👥 Kimler İçin?
-KullanıcıRolüYaşlı / İhtiyaç sahibiTek butonla yardım çağırırAkraba / BakıcıEkranı görür, yönlendirir veya kontrol eder
+## 🏗️ Teknoloji Yığını
 
-📲 Nasıl Çalışır?
-İlk Kurulum (Bir Kerelik)
+| Katman | Teknoloji |
+| :--- | :--- |
+| **Uygulama & State** | Flutter (Dart), `flutter_riverpod` |
+| **Signaling & Telemetri** | Firebase Realtime Database (`europe-west1`), `database.rules.json`, FCM |
+| **Medya & Kontrol** | WebRTC (`flutter_webrtc`) — Video Track + `RTCDataChannel` |
+| **Android Native (Kotlin)** | `AccessibilityService`, `MediaProjection`, `ForegroundService`, `BootReceiver` |
+| **Yerel Depolama** | `shared_preferences` |
 
-Akraba uygulamayı kurar, "Yardım Edeceğim" seçer, ismini girer
-Uygulama 6 haneli bir eşleşme kodu üretir
-Akraba bu kodu yaşlıya verir
-Yaşlı uygulamayı kurar, "Yardıma İhtiyacım Var" seçer, kodu girer
-İki cihaz eşleşir — bir daha kod girmek gerekmez
+## 🚀 Geliştirici Kurulumu
 
-Günlük Kullanım
-Yaşlı butona basar
-       ↓
-Akraba haberdar olur
-       ↓
-Akraba "Ekranı Gör" der
-       ↓
-Yaşlının ekranı canlı görünür
-       ↓
-Akraba lazerle yönlendirir veya kontrol eder
-       ↓
-Sorun çözülür, akraba "Tamam" der
-
-🖥️ Ekranlar
-Yaşlı Ekranı
-
-Koyu arka plan, büyük yazılar
-Ortada dev kırmızı buton: "NADİR'İ ÇAĞIR"
-Butona basınca renk değişir: "BEKLİYORUM..."
-Başka hiçbir karmaşıklık yok
-
-Akraba Ekranı
-
-"Merhaba, [İsim]" karşılama
-Yaşlı bağlı değilse: "Bağlı yakınınız yok" uyarısı
-Yaşlı bağlıysa: Durum kartı (yeşil = güvende, kırmızı = yardım bekliyor)
-"Ekranı Gör" butonu → canlı ekran paylaşımı başlar
-Sorun çözülünce "Sıfırla" butonu
-
-
-🔧 Teknik Altyapı
-TeknolojiKullanım AmacıFlutteriOS ve Android için tek kod tabanıFirebase Realtime DBAnlık çağrı durumuCobrowse.ioEkran paylaşımı + lazer + uzaktan kontrolRiverpodUygulama state yönetimiSharedPreferencesCihazda oturum saklamaFCMPush bildirim (yakında)
-
-🗺️ Yapılacaklar (Yol Haritası)
-✅ Tamamlananlar
-
- Temel uygulama yapısı
- Firebase bağlantısı
- Giriş ekranı — rol seçimi ve eşleşme kodu
- Yaşlı ekranı tasarımı
- Akraba ekranı tasarımı
- Cobrowse iOS native entegrasyonu
- Ekran paylaşımı ve lazer işaretçi
- Dinamik isim gösterimi
-
-Devam Edenler
-
- Firebase çağrı sistemini eşleşme koduna bağla (birden fazla aile desteği)
- Android Cobrowse tam uzaktan kontrol (AccessibilityService)
- Push bildirim — Apple Developer hesabı alınınca (FCM)
-
-Gelecek Özellikler
-
- Çoklu akraba desteği (birden fazla kişiye çağrı)
- Çağrı geçmişi
- Sesli / görüntülü arama
- Konum paylaşımı
- App Store / Play Store yayını
-
-
-🔒 Gizlilik ve Güvenlik
-Ekran paylaşımı hassas bir özelliktir. Bu nedenle:
-
-Bağlantı yalnızca yaşlının onayladığı kişiyle kurulur
-Eşleşme kodu bir kez girilir, sonra otomatik bağlantı yapılmaz
-Firebase yapılandırma dosyaları Git'e yüklenmez
-Cobrowse bağlantısı şifrelidir
-İleride: oturum başlamadan önce yaşlıya bildirim gösterilecek
-
-
-💰 Maliyet
-DönemMaliyetGeliştirme ve testÜcretsizYayın sonrası~$70-80/ay + $99/yıl Apple
-1
-🚀 Kurulum (Geliştiriciler İçin)
-bash# Repoyu klonla
-git clone https://github.com/kaanunsay/Yakinim.git
+```bash
 cd Yakinim
-
-# Bağımlılıkları yükle
 flutter pub get
 
-# iOS için
-cd ios && pod install && cd ..
+# Statik analiz ve testler
+flutter analyze
+flutter test
 
-# Çalıştır
-flutter run
+# Android debug APK derleme
+flutter build apk --debug
+```
 
-⚠️ GoogleService-Info.plist (iOS) ve google-services.json (Android) dosyaları güvenlik nedeniyle repoya dahil edilmemiştir. Firebase Console'dan indirip ilgili klasörlere eklemeniz gerekir.
-
-
-📬 İletişim
-Geliştirici: Kaan Unsay
-GitHub: @kaanunsay
+> ⚠️ `android/app/google-services.json` ve `ios/Runner/GoogleService-Info.plist` dosyaları güvenlik nedeniyle repoya dahil edilmez; Firebase Console'dan indirip ilgili dizinlere yerleştirmeniz gerekir. Firebase Realtime Database güvenlik kuralları için `database.rules.json` dosyasını Firebase Console'a yükleyin.

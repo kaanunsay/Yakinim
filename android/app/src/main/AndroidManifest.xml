@@ -10,9 +10,15 @@
     <!-- Titreşim -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Arka planda çalışma — ekran paylaşımı için zorunlu -->
+    <!-- Arka planda çalışma — ekran paylaşımı ve koruma servisi için zorunlu -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <!-- PRD 2.1: Yaşlı cihazı sistem izinleri (Overlay & Pil Optimizasyonu) -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Ekran kaydı -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -77,13 +83,23 @@
             android:foregroundServiceType="mediaProjection"
             android:exported="false" />
 
-        <!-- Custom Foreground Service for screen sharing on Android 14+ -->
+        <!-- Custom Foreground Service: "Yakınım Koruma Aktif" & Android 14+ MediaProjection -->
         <service
             android:name=".ScreenCaptureService"
-            android:foregroundServiceType="mediaProjection"
+            android:foregroundServiceType="mediaProjection|dataSync"
             android:exported="false" />
 
-
+        <!-- Cihaz yeniden başlatıldığında koruma servisini otomatik başlat -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
 
         <!-- Flutter plugin registry -->
         <meta-data

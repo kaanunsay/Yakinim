@@ -11,8 +11,18 @@ val newBuildDir: Directory =
         .get()
 rootProject.layout.buildDirectory.value(newBuildDir)
 
+val asciiBuildDir: Directory =
+    rootProject.layout.buildDirectory
+        .dir(java.io.File(System.getProperty("java.io.tmpdir"), "yakinim_cxx_build").absolutePath)
+        .get()
+
 subprojects {
-    val newSubprojectBuildDir: Directory = newBuildDir.dir(project.name)
+    val newSubprojectBuildDir: Directory =
+        if (project.name == "jni") {
+            asciiBuildDir.dir(project.name)
+        } else {
+            newBuildDir.dir(project.name)
+        }
     project.layout.buildDirectory.value(newSubprojectBuildDir)
 }
 subprojects {

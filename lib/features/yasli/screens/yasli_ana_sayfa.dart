@@ -3,33 +3,66 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../../../core/services/firebase_service.dart';
+import '../../../core/models/kullanici_model.dart';
 import '../../../core/services/auth_service.dart';
+import '../../../core/services/firebase_service.dart';
 import '../../../core/services/webrtc_service.dart';
-import '../../akraba/screens/akraba_ana_sayfa.dart' show eslesmeKoduProvider;
+import '../../../core/constants/app_constants.dart';
 import '../../auth/screens/giris_ekrani.dart';
 
+// ─── Providers ─────────────────────────────────────────────────────────────────
+
+/// Yaşlı cihazındaki tüm akraba kodları listesi (SharedPreferences'tan)
 final eslesmeKodlariListesiProvider = FutureProvider<List<String>>((ref) {
   return AuthService.eslesmeKodlariniAl();
 });
 
-final cagriDurumuProvider = StreamProvider<bool>((ref) {
-  final kodlarAsync = ref.watch(eslesmeKodlariListesiProvider);
-  final kodlar = kodlarAsync.valueOrNull ?? [];
-  if (kodlar.isEmpty) {
-    final kodAsync = ref.watch(eslesmeKoduProvider);
-    final kod = kodAsync.valueOrNull ?? '';
-    if (kod.isNotEmpty) {
-      return FirebaseService.cagriDurumuDinle(kod);
-    }
-    return Stream.value(false);
+/// Akraba isimlerini Firebase'den çek (kodlar değişince yeniden çek)
+final akrabaIsimleriProvider = FutureProvider<List<String>>((ref) async {
+  final kodlar = await ref.watch(eslesmeKodlariListesiProvider.future);
+  if (kodlar.isEmpty) return [];
+
+  final isimler = <String>[];
+  for (final kod in kodlar) {
+    try {
+      final snap = await FirebaseService.database
+          .ref('${AppConstants.kullanicilarPath}/$kod/akraba/isim')
+          .get();
+      if (snap.exists && snap.value != null) {
+        isimler.add(snap.value.toString());
+      }
+    } catch (_) {}
   }
-  return FirebaseService.cagriDurumuDinleCoklu(kodlar);
+  return isimler;
 });
 
-final akrabaIsmiProvider = FutureProvider<String>((ref) {
-  return FirebaseService.akrabaIsmiAl();
+/// Kod -> Akraba İsmi eşlemesi (yetki kaldırma / yönetim için)
+final akrabaHaritasiProvider =
+    FutureProvider<Map<String, String>>((ref) async {
+  final kodlar = await ref.watch(eslesmeKodlariListesiProvider.future);
+  final harita = <String, String>{};
+  for (final kod in kodlar) {
+    try {
+      final snap = await FirebaseService.database
+          .ref('${AppConstants.kullanicilarPath}/$kod/akraba/isim')
+          .get();
+      if (snap.exists && snap.value != null) {
+        harita[kod] = snap.value.toString();
+      }
+    } catch (_) {}
+  }
+  return harita;
 });
+
+/// Son bağlantı geçmişi (Audit Log)
+final baglantiGecmisiProvider =
+    FutureProvider<List<BaglantiGecmisiModel>>((ref) async {
+  final kodlar = await ref.watch(eslesmeKodlariListesiProvider.future);
+  if (kodlar.isEmpty) return [];
+  return FirebaseService.baglantiGecmisiAl(kodlar);
+});
+
+// ─── Ana Sayfa ─────────────────────────────────────────────────────────────────
 
 class YasliAnaSayfa extends ConsumerStatefulWidget {
   const YasliAnaSayfa({super.key});
@@ -38,46 +71,91 @@ class YasliAnaSayfa extends ConsumerStatefulWidget {
   ConsumerState<YasliAnaSayfa> createState() => _YasliAnaSayfaState();
 }
 
-class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa> {
-  bool _islemDevamEdiyor = false;
+class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
+    with WidgetsBindingObserver {
   bool _erisislebilirlikAktif = false;
-  StreamSubscription<WebRtcDurum>? _durumSub;
-
-  // Çoklu akraba
+  bool _overlayAktif = false;
+  bool _pilOptimizasyonuDevreDisi = false;
+  bool _korumaServisiAktif = false;
+  WebRtcDurum _webrtcDurum = WebRtcService.durum;
   List<String> _akrabaKodlari = [];
 
   // "Yeni Akraba Ekle" UI
   final _yeniKodController = TextEditingController();
   bool _yeniAkrabaEkleniyor = false;
   String? _yeniAkrabaHata;
+  Timer? _telemetriTimer;
+  StreamSubscription<WebRtcDurum>? _durumSub;
 
   @override
   void initState() {
     super.initState();
-    _erisislebilirlikDurumKontrol();
-    _durumSub = WebRtcService.durumStream.listen((durum) {
-      if (mounted) setState(() {});
-    });
+    WidgetsBinding.instance.addObserver(this);
+    _tumIzinleriKontrolEt();
     _akrabaKodlariniYukleVeDinle();
+    _durumSub = WebRtcService.durumStream.listen((yeniDurum) {
+      if (mounted) {
+        setState(() => _webrtcDurum = yeniDurum);
+      }
+    });
+    _telemetriTimer = Timer.periodic(
+      const Duration(seconds: 45),
+      (_) => _telemetriGonder(),
+    );
   }
 
   @override
   void dispose() {
     _durumSub?.cancel();
+    _telemetriTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _yeniKodController.dispose();
     super.dispose();
   }
 
-  Future<void> _erisislebilirlikDurumKontrol() async {
-    final aktif = await WebRtcService.erisislebilirlikAktifMi();
-    if (mounted) setState(() => _erisislebilirlikAktif = aktif);
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _tumIzinleriKontrolEt();
+    }
+  }
+
+  Future<void> _tumIzinleriKontrolEt() async {
+    final eris = await WebRtcService.erisislebilirlikAktifMi();
+    final overlay = await WebRtcService.overlayIzniAktifMi();
+    final pil = await WebRtcService.pilOptimizasyonuDevreDisiMi();
+    final koruma = await WebRtcService.korumaServisiAktifMi();
+    if (mounted) {
+      setState(() {
+        _erisislebilirlikAktif = eris;
+        _overlayAktif = overlay;
+        _pilOptimizasyonuDevreDisi = pil;
+        _korumaServisiAktif = koruma;
+      });
+    }
   }
 
   Future<void> _akrabaKodlariniYukleVeDinle() async {
     final kodlar = await AuthService.eslesmeKodlariniAl();
     if (mounted) setState(() => _akrabaKodlari = kodlar);
-    // Firebase'den gelen bağlantı isteklerini dinle (arka planda)
+    // Akraba bağlantı isteklerini arka planda pasif dinle + Foreground Servisini başlat
     await WebRtcService.istekleriniDinlemeBaslat(kodlar);
+    await _tumIzinleriKontrolEt();
+    await _telemetriGonder();
+  }
+
+  Future<void> _telemetriGonder() async {
+    if (_akrabaKodlari.isEmpty) return;
+    final durum = await WebRtcService.cihazDurumuAl();
+    final pil = (durum['batteryLevel'] is int)
+        ? durum['batteryLevel'] as int
+        : 100;
+    final sarj = durum['isCharging'] == true;
+    await FirebaseService.yasliTelemetriGuncelle(
+      eslesmeKodlari: _akrabaKodlari,
+      pilSeviyesi: pil,
+      sarjOluyor: sarj,
+    );
   }
 
   Future<void> _yeniAkrabaEkle() async {
@@ -102,6 +180,8 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa> {
         ),
       );
       ref.invalidate(eslesmeKodlariListesiProvider);
+      ref.invalidate(akrabaIsimleriProvider);
+      ref.invalidate(akrabaHaritasiProvider);
       await _akrabaKodlariniYukleVeDinle();
     } else {
       setState(() =>
@@ -111,129 +191,87 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa> {
     setState(() => _yeniAkrabaEkleniyor = false);
   }
 
-  @override
-  Widget build(BuildContext context) {
-    // Çağrı bitti → oturumu kapat
-    ref.listen<AsyncValue<bool>>(cagriDurumuProvider, (previous, next) async {
-      if (previous is AsyncData<bool> && next is AsyncData<bool>) {
-        if (previous.value == true && next.value == false) {
-          if (mounted) setState(() => _islemDevamEdiyor = false);
-        }
-      }
-    });
-
-    final cagriDurumu = ref.watch(cagriDurumuProvider);
-    final akrabaIsmiAsync = ref.watch(akrabaIsmiProvider);
-    final akrabaIsmi = akrabaIsmiAsync.valueOrNull ?? 'Yakınınız';
-    final webrtcDurum = WebRtcService.durum;
-
-    return Scaffold(
-      backgroundColor: const Color(0xFF1A1A2E),
-      body: SafeArea(
-        child: Stack(
-          children: [
-            Center(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 24),
-                child: cagriDurumu.when(
-                  data: (cagriYapildiMi) => Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      const SizedBox(height: 60),
-                      _YasliIcerik(
-                        cagriYapildiMi: cagriYapildiMi,
-                        akrabaIsmi: akrabaIsmi,
-                        islemDevamEdiyor: _islemDevamEdiyor,
-                        webrtcDurum: webrtcDurum,
-                        erisislebilirlikAktif: _erisislebilirlikAktif,
-                        onCagriBaslat: _cagriBaslat,
-                        onCagriIptal: _cagriIptal,
-                        onErisislebilirlikAc: _erisislebilirlikAc,
-                      ),
-                      const SizedBox(height: 32),
-                      // ── Yeni Akraba Ekle Bölümü ──────────────────────────
-                      _YeniAkrabaEkleBolumu(
-                        controller: _yeniKodController,
-                        ekleniyor: _yeniAkrabaEkleniyor,
-                        hata: _yeniAkrabaHata,
-                        akrabaKodlari: _akrabaKodlari,
-                        onEkle: _yeniAkrabaEkle,
-                      ),
-                      const SizedBox(height: 24),
-                    ],
-                  ),
-                  loading: () => const CircularProgressIndicator(
-                      color: Color(0xFF4A90D9)),
-                  error: (e, _) => const _HataMesaji(),
-                ),
-              ),
-            ),
-            Positioned(
-              top: 12,
-              right: 12,
-              child: IconButton(
-                icon: const Icon(Icons.logout_rounded,
-                    color: Color(0xFF444466), size: 28),
-                tooltip: 'Çıkış Yap',
-                onPressed: () => _cikisYap(context),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _cagriBaslat() async {
-    if (_islemDevamEdiyor) return;
-    setState(() => _islemDevamEdiyor = true);
-    HapticFeedback.heavyImpact();
-
-    final kodlar = _akrabaKodlari.isNotEmpty
-        ? _akrabaKodlari
-        : [ref.read(eslesmeKoduProvider).valueOrNull ?? ''];
-
-    // Tüm akrabalar için çoklu akraba ekran paylaşımını başlat
-    final basarili = await WebRtcService.ekranPaylasimBaslatCoklu(
-      eslesmeKodlari: kodlar,
-    );
-
-    if (!basarili && mounted) {
-      setState(() => _islemDevamEdiyor = false);
+  Future<void> _akrabaYetkisiKaldir(String kod, String isim) async {
+    if (_akrabaKodlari.length <= 1) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Ekran paylaşımı başlatılamadı. İzin verdiğinizden emin olun.'),
-          backgroundColor: Color(0xFFE53935),
+          content: Text('En az bir eşleşme kodu aktif kalmalıdır.'),
+          backgroundColor: Color(0xFFFF6F00),
         ),
       );
       return;
     }
 
-    // TÜM akraba kodlarına çağrı durumu yaz
-    await FirebaseService.yardimCagirTumKodlara(kodlar);
+    final onay = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF16213E),
+        title: const Text('Yetkiyi Kaldır',
+            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+        content: Text(
+          '$isim ($kod) adlı yakının uzaktan erişim yetkisini kaldırmak istiyor musunuz?',
+          style: const TextStyle(color: Color(0xFF8899BB), fontSize: 15),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('İptal',
+                style: TextStyle(color: Color(0xFF888899))),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Kaldır',
+                style: TextStyle(color: Color(0xFFE53935))),
+          ),
+        ],
+      ),
+    );
 
-    if (mounted) setState(() => _islemDevamEdiyor = false);
+    if (onay == true) {
+      final silindi = await AuthService.yasliAkrabaSil(kod);
+      if (silindi && mounted) {
+        ref.invalidate(eslesmeKodlariListesiProvider);
+        ref.invalidate(akrabaIsimleriProvider);
+        ref.invalidate(akrabaHaritasiProvider);
+        await _akrabaKodlariniYukleVeDinle();
+      }
+    }
   }
 
-  Future<void> _cagriIptal() async {
-    HapticFeedback.mediumImpact();
-    final kodlar = _akrabaKodlari.isNotEmpty
-        ? _akrabaKodlari
-        : [ref.read(eslesmeKoduProvider).valueOrNull ?? ''];
-    // Tüm akraba bağlantılarını kapat
-    for (final kod in kodlar) {
-      await WebRtcService.oturumuKapat(
-          eslesmeKodu: kod, localStreamDaDurdur: false);
+  Future<void> _aktifPaylasimiDurdur() async {
+    HapticFeedback.heavyImpact();
+    await WebRtcService.oturumuKapat(localStreamDaDurdur: true);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Canlı ekran paylaşımı durduruldu.'),
+          backgroundColor: Color(0xFFE53935),
+        ),
+      );
     }
-    await WebRtcService.ekranPaylasiminiTamamenDurdur(); // localStream ve servisi kapat
-    // Tüm kodlarda durumu sıfırla
-    await FirebaseService.sorunCozulduTumKodlara(kodlar);
   }
 
   Future<void> _erisislebilirlikAc() async {
     await WebRtcService.erisislebilirlikAyarlariAc();
     await Future.delayed(const Duration(seconds: 2));
-    await _erisislebilirlikDurumKontrol();
+    await _tumIzinleriKontrolEt();
+  }
+
+  Future<void> _overlayIzniAc() async {
+    await WebRtcService.overlayIzniIste();
+    await Future.delayed(const Duration(seconds: 2));
+    await _tumIzinleriKontrolEt();
+  }
+
+  Future<void> _pilOptimizasyonuAc() async {
+    await WebRtcService.pilOptimizasyonuIzniIste();
+    await Future.delayed(const Duration(seconds: 2));
+    await _tumIzinleriKontrolEt();
+  }
+
+  Future<void> _korumaServisiEtkinlestir() async {
+    await WebRtcService.korumaServisiBaslat();
+    await _tumIzinleriKontrolEt();
   }
 
   Future<void> _cikisYap(BuildContext context) async {
@@ -274,6 +312,582 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa> {
       }
     }
   }
+
+  bool get _tumIzinlerTamam =>
+      _erisislebilirlikAktif &&
+      _overlayAktif &&
+      _pilOptimizasyonuDevreDisi &&
+      _korumaServisiAktif;
+
+  bool get _canliDestekAktif =>
+      _webrtcDurum == WebRtcDurum.bagli ||
+      _webrtcDurum == WebRtcDurum.ekranPaylasiliyor;
+
+  @override
+  Widget build(BuildContext context) {
+    final akrabaIsimleriAsync = ref.watch(akrabaIsimleriProvider);
+    final akrabaIsimleri = akrabaIsimleriAsync.valueOrNull ?? [];
+    final akrabaHaritasiAsync = ref.watch(akrabaHaritasiProvider);
+    final akrabaHaritasi = akrabaHaritasiAsync.valueOrNull ?? {};
+    final gecmisAsync = ref.watch(baglantiGecmisiProvider);
+    final gecmisListesi = gecmisAsync.valueOrNull ?? [];
+    final birincilKod = _akrabaKodlari.isNotEmpty ? _akrabaKodlari.first : '';
+
+    return Scaffold(
+      backgroundColor: const Color(0xFF1A1A2E),
+      body: SafeArea(
+        child: Stack(
+          children: [
+            SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: Column(
+                children: [
+                  const SizedBox(height: 56),
+
+                  // ── Canlı Uzaktan Destek Uyarısı & Durdurma Butonu ────────
+                  if (_canliDestekAktif) ...[
+                    _CanliDestekAktifKarti(
+                      onDurdur: _aktifPaylasimiDurdur,
+                    ),
+                    const SizedBox(height: 20),
+                  ],
+
+                  // ── PRD 2.1: Tek Seferlik Kurulum Sihirbazı (Sistem İzinleri) ──
+                  if (!_tumIzinlerTamam) ...[
+                    _KurulumSihirbaziKarti(
+                      erisislebilirlikAktif: _erisislebilirlikAktif,
+                      overlayAktif: _overlayAktif,
+                      pilOptimizasyonuDevreDisi: _pilOptimizasyonuDevreDisi,
+                      korumaServisiAktif: _korumaServisiAktif,
+                      onErisislebilirlikAc: _erisislebilirlikAc,
+                      onOverlayAc: _overlayIzniAc,
+                      onPilAc: _pilOptimizasyonuAc,
+                      onKorumaBaslat: _korumaServisiEtkinlestir,
+                    ),
+                    const SizedBox(height: 24),
+                  ],
+
+                  // ── Pasif Koruma Bilgi Bloku ─────────────────────────────
+                  _KorumaBloku(
+                    akrabaIsimleri: akrabaIsimleri,
+                    akrabaHaritasi: akrabaHaritasi,
+                    cihazKodu: birincilKod,
+                    korumaAktif: _korumaServisiAktif,
+                    onAkrabaSil: _akrabaKodlari.length > 1
+                        ? _akrabaYetkisiKaldir
+                        : null,
+                  ),
+
+                  const SizedBox(height: 28),
+
+                  // ── Yeni Akraba Ekle ─────────────────────────────────────
+                  _YeniAkrabaEkleBolumu(
+                    controller: _yeniKodController,
+                    ekleniyor: _yeniAkrabaEkleniyor,
+                    hata: _yeniAkrabaHata,
+                    akrabaKodlari: _akrabaKodlari,
+                    onEkle: _yeniAkrabaEkle,
+                  ),
+
+                  if (gecmisListesi.isNotEmpty) ...[
+                    const SizedBox(height: 24),
+                    _BaglantiGecmisiBolumu(gecmis: gecmisListesi),
+                  ],
+
+                  const SizedBox(height: 32),
+                ],
+              ),
+            ),
+
+            // Çıkış butonu
+            Positioned(
+              top: 12,
+              right: 12,
+              child: IconButton(
+                icon: const Icon(Icons.logout_rounded,
+                    color: Color(0xFF444466), size: 28),
+                tooltip: 'Çıkış Yap',
+                onPressed: () => _cikisYap(context),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ─── Canlı Uzaktan Destek Kartı ───────────────────────────────────────────────
+
+class _CanliDestekAktifKarti extends StatelessWidget {
+  final VoidCallback onDurdur;
+  const _CanliDestekAktifKarti({required this.onDurdur});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: const Color(0xFF4CAF50).withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(
+          color: const Color(0xFF4CAF50).withValues(alpha: 0.6),
+          width: 1.5,
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.cast_connected_rounded,
+              color: Color(0xFF4CAF50), size: 32),
+          const SizedBox(width: 14),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Canlı Destek Aktif',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16,
+                  ),
+                ),
+                SizedBox(height: 2),
+                Text(
+                  'Yakınınız şu anda ekranınızı görüntülüyor ve size yardımcı oluyor.',
+                  style: TextStyle(color: Color(0xFFBBDDCC), fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFE53935),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+            onPressed: onDurdur,
+            child: const Text(
+              'Durdur',
+              style: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.bold,
+                fontSize: 13,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ─── Kurulum Sihirbazı Kartı (PRD 2.1) ─────────────────────────────────────────
+
+class _KurulumSihirbaziKarti extends StatelessWidget {
+  final bool erisislebilirlikAktif;
+  final bool overlayAktif;
+  final bool pilOptimizasyonuDevreDisi;
+  final bool korumaServisiAktif;
+  final VoidCallback onErisislebilirlikAc;
+  final VoidCallback onOverlayAc;
+  final VoidCallback onPilAc;
+  final VoidCallback onKorumaBaslat;
+
+  const _KurulumSihirbaziKarti({
+    required this.erisislebilirlikAktif,
+    required this.overlayAktif,
+    required this.pilOptimizasyonuDevreDisi,
+    required this.korumaServisiAktif,
+    required this.onErisislebilirlikAc,
+    required this.onOverlayAc,
+    required this.onPilAc,
+    required this.onKorumaBaslat,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: const Color(0xFF16213E),
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(
+          color: const Color(0xFFFF6F00).withValues(alpha: 0.45),
+          width: 1.5,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.auto_fix_high_rounded,
+                  color: Color(0xFFFF6F00), size: 24),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Tek Seferlik Kurulum Sihirbazı',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 17,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Yakınınızın onay gerektirmeden tek tıkla bağlanabilmesi için aşağıdaki izinleri bir kez etkinleştirin.',
+            style: TextStyle(color: Color(0xFF8899BB), fontSize: 13),
+          ),
+          const SizedBox(height: 16),
+          _IzinSatiri(
+            baslik: 'Erişilebilirlik (Uzaktan Dokunma)',
+            aciklama: 'AccessibilityService jest simülasyonu',
+            aktif: erisislebilirlikAktif,
+            onTap: onErisislebilirlikAc,
+          ),
+          const SizedBox(height: 10),
+          _IzinSatiri(
+            baslik: 'Üstte Gösterim İzni',
+            aciklama: 'SYSTEM_ALERT_WINDOW arka plan başlatma',
+            aktif: overlayAktif,
+            onTap: onOverlayAc,
+          ),
+          const SizedBox(height: 10),
+          _IzinSatiri(
+            baslik: 'Pil Optimizasyonunu Yoksay',
+            aciklama: 'Uygulama kapalıyken bağlantıyı korur',
+            aktif: pilOptimizasyonuDevreDisi,
+            onTap: onPilAc,
+          ),
+          const SizedBox(height: 10),
+          _IzinSatiri(
+            baslik: 'Yakınım Koruma Aktif Servisi',
+            aciklama: 'Kalıcı arka plan dinleme servisi',
+            aktif: korumaServisiAktif,
+            onTap: onKorumaBaslat,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _IzinSatiri extends StatelessWidget {
+  final String baslik;
+  final String aciklama;
+  final bool aktif;
+  final VoidCallback onTap;
+
+  const _IzinSatiri({
+    required this.baslik,
+    required this.aciklama,
+    required this.aktif,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final renk = aktif ? const Color(0xFF4CAF50) : const Color(0xFFFF6F00);
+    return InkWell(
+      onTap: aktif ? null : onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: renk.withValues(alpha: 0.1),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: renk.withValues(alpha: 0.35)),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              aktif
+                  ? Icons.check_circle_rounded
+                  : Icons.radio_button_unchecked_rounded,
+              color: renk,
+              size: 22,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    baslik,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 14,
+                    ),
+                  ),
+                  Text(
+                    aciklama,
+                    style: const TextStyle(
+                      color: Color(0xFF8899BB),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (!aktif)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFF6F00),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Text(
+                  'İzin Ver',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ─── Pasif Koruma Bloku ────────────────────────────────────────────────────────
+
+class _KorumaBloku extends StatelessWidget {
+  final List<String> akrabaIsimleri;
+  final Map<String, String> akrabaHaritasi;
+  final String cihazKodu;
+  final bool korumaAktif;
+  final void Function(String kod, String isim)? onAkrabaSil;
+
+  const _KorumaBloku({
+    required this.akrabaIsimleri,
+    required this.akrabaHaritasi,
+    required this.cihazKodu,
+    required this.korumaAktif,
+    this.onAkrabaSil,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isimMetni = akrabaIsimleri.isEmpty
+        ? null
+        : akrabaIsimleri.join(' ve ');
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(32),
+      decoration: BoxDecoration(
+        color: const Color(0xFF16213E),
+        borderRadius: BorderRadius.circular(32),
+        border: Border.all(
+            color: const Color(0xFF4A90D9).withValues(alpha: 0.3), width: 1.5),
+      ),
+      child: Column(
+        children: [
+          // Kalkan ikonu
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: const Color(0xFF4A90D9).withValues(alpha: 0.15),
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(
+              Icons.shield_rounded,
+              color: Color(0xFF4A90D9),
+              size: 64,
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+            decoration: BoxDecoration(
+              color: (korumaAktif
+                      ? const Color(0xFF4CAF50)
+                      : const Color(0xFF4A90D9))
+                  .withValues(alpha: 0.15),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: Text(
+              korumaAktif ? '● Yakınım Koruma Aktif' : '● Koruma Hazır',
+              style: TextStyle(
+                color: korumaAktif
+                    ? const Color(0xFF4CAF50)
+                    : const Color(0xFF4A90D9),
+                fontSize: 13,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          const Text(
+            'Bu cihaz korunmaktadır',
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.bold,
+              color: Colors.white,
+            ),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 12),
+
+          if (isimMetni != null) ...[
+            Text(
+              '$isimMetni tarafından uzaktan desteklenecek şekilde korunmaktadır.',
+              style: const TextStyle(
+                fontSize: 16,
+                color: Color(0xFF8899BB),
+                height: 1.5,
+              ),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 20),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: akrabaHaritasi.entries.isNotEmpty
+                  ? akrabaHaritasi.entries
+                      .map(
+                        (e) => _AkrabaBadge(
+                          isim: e.value,
+                          onSil: onAkrabaSil != null
+                              ? () => onAkrabaSil!(e.key, e.value)
+                              : null,
+                        ),
+                      )
+                      .toList()
+                  : akrabaIsimleri
+                      .map((isim) => _AkrabaBadge(isim: isim))
+                      .toList(),
+            ),
+          ] else
+            Text(
+              'Aşağıdaki eşleştirme kodunu yakınınızla paylaşın veya yakınınızın 6 haneli kodunu girin.',
+              style: TextStyle(
+                fontSize: 15,
+                color: Colors.white.withValues(alpha: 0.5),
+                height: 1.5,
+              ),
+              textAlign: TextAlign.center,
+            ),
+
+          if (cihazKodu.isNotEmpty) ...[
+            const SizedBox(height: 22),
+            GestureDetector(
+              onTap: () {
+                Clipboard.setData(ClipboardData(text: cihazKodu));
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Eşleştirme kodu panoya kopyalandı'),
+                    duration: Duration(seconds: 2),
+                  ),
+                );
+              },
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.12)),
+                ),
+                child: Column(
+                  children: [
+                    const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Cihaz Eşleştirme Kodu',
+                          style: TextStyle(
+                            color: Color(0xFF8899BB),
+                            fontSize: 12,
+                          ),
+                        ),
+                        SizedBox(width: 6),
+                        Icon(Icons.copy_rounded,
+                            color: Color(0xFF8899BB), size: 13),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      cihazKodu,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 24,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 6,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _AkrabaBadge extends StatelessWidget {
+  final String isim;
+  final VoidCallback? onSil;
+  const _AkrabaBadge({required this.isim, this.onSil});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+      decoration: BoxDecoration(
+        color: const Color(0xFF4A90D9).withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+            color: const Color(0xFF4A90D9).withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.verified_user_rounded,
+              color: Color(0xFF4A90D9), size: 16),
+          const SizedBox(width: 6),
+          Text(
+            isim,
+            style: const TextStyle(
+              color: Color(0xFF4A90D9),
+              fontWeight: FontWeight.w600,
+              fontSize: 14,
+            ),
+          ),
+          if (onSil != null) ...[
+            const SizedBox(width: 6),
+            GestureDetector(
+              onTap: onSil,
+              child: const Icon(
+                Icons.close_rounded,
+                color: Color(0xFF8899BB),
+                size: 16,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }
 
 // ─── Yeni Akraba Ekle Bölümü ───────────────────────────────────────────────────
@@ -311,7 +925,7 @@ class _YeniAkrabaEkleBolumu extends StatelessWidget {
                   color: Color(0xFF4A90D9), size: 20),
               const SizedBox(width: 8),
               const Text(
-                'Akrabalar',
+                'Yeni Akraba Ekle',
                 style: TextStyle(
                   color: Colors.white,
                   fontSize: 16,
@@ -327,7 +941,7 @@ class _YeniAkrabaEkleBolumu extends StatelessWidget {
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: Text(
-                  '${akrabaKodlari.length} kişi',
+                  '${akrabaKodlari.length} eşleşme',
                   style: const TextStyle(
                       color: Color(0xFF4A90D9),
                       fontSize: 12,
@@ -337,7 +951,6 @@ class _YeniAkrabaEkleBolumu extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 16),
-          // Kod giriş alanı
           Row(
             children: [
               Expanded(
@@ -405,297 +1018,81 @@ class _YeniAkrabaEkleBolumu extends StatelessWidget {
               ),
             ],
           ),
-          if (akrabaKodlari.isEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 12),
-              child: Text(
-                'Yeni akraba eklemek için yukarıdaki alana\nakrabanızın 6 haneli kodunu girin.',
-                style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.4),
-                    fontSize: 13),
-              ),
-            ),
         ],
       ),
     );
   }
 }
 
-// ─── UI Bileşenleri ────────────────────────────────────────────────────────────
+// ─── Bağlantı Geçmişi (Audit Log) Bölümü ──────────────────────────────────────
 
-class _YasliIcerik extends StatelessWidget {
-  final bool cagriYapildiMi;
-  final String akrabaIsmi;
-  final bool islemDevamEdiyor;
-  final WebRtcDurum webrtcDurum;
-  final bool erisislebilirlikAktif;
-  final VoidCallback onCagriBaslat;
-  final VoidCallback onCagriIptal;
-  final VoidCallback onErisislebilirlikAc;
+class _BaglantiGecmisiBolumu extends StatelessWidget {
+  final List<BaglantiGecmisiModel> gecmis;
+  const _BaglantiGecmisiBolumu({required this.gecmis});
 
-  const _YasliIcerik({
-    required this.cagriYapildiMi,
-    required this.akrabaIsmi,
-    required this.islemDevamEdiyor,
-    required this.webrtcDurum,
-    required this.erisislebilirlikAktif,
-    required this.onCagriBaslat,
-    required this.onCagriIptal,
-    required this.onErisislebilirlikAc,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final paylasimAktif = cagriYapildiMi ||
-        webrtcDurum == WebRtcDurum.bagli ||
-        webrtcDurum == WebRtcDurum.ekranPaylasiliyor;
-
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        // Erişilebilirlik uyarısı (kontrol için gerekli)
-        if (!erisislebilirlikAktif) ...[
-          _ErisislebilirlikUyarisi(onAc: onErisislebilirlikAc),
-          const SizedBox(height: 24),
-        ],
-
-        Text(
-          paylasimAktif
-              ? '$akrabaIsmi bağlandı!'
-              : 'Yardıma mı ihtiyacın var?',
-          style: TextStyle(
-            fontSize: 28,
-            fontWeight: FontWeight.w600,
-            color: paylasimAktif
-                ? const Color(0xFF4CAF50)
-                : const Color(0xFFCCCCDD),
-          ),
-          textAlign: TextAlign.center,
-        ),
-
-        const SizedBox(height: 48),
-
-        // Ana çağrı butonu
-        GestureDetector(
-          onTap: (paylasimAktif || islemDevamEdiyor) ? null : onCagriBaslat,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 300),
-            width: double.infinity,
-            height: 220,
-            decoration: BoxDecoration(
-              color: _butonRengi(),
-              borderRadius: BorderRadius.circular(40),
-              boxShadow: [
-                BoxShadow(
-                  color: _butonRengi().withValues(alpha: 0.5),
-                  blurRadius: 32,
-                  offset: const Offset(0, 10),
-                ),
-              ],
-            ),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                if (islemDevamEdiyor)
-                  const CircularProgressIndicator(
-                      color: Colors.white, strokeWidth: 3)
-                else
-                  Icon(
-                    paylasimAktif
-                        ? Icons.screen_share_rounded
-                        : Icons.pan_tool_rounded,
-                    color: Colors.white,
-                    size: 72,
-                  ),
-                const SizedBox(height: 16),
-                Text(
-                  _butonMetni(),
-                  style: const TextStyle(
-                    fontSize: 26,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                    letterSpacing: 1.0,
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-              ],
-            ),
-          ),
-        ),
-
-        const SizedBox(height: 40),
-
-        if (paylasimAktif) ...[
-          _BaglantiDurumuKarti(durum: webrtcDurum, akrabaIsmi: akrabaIsmi),
-          const SizedBox(height: 20),
-          TextButton.icon(
-            onPressed: onCagriIptal,
-            icon: const Icon(Icons.stop_circle_outlined,
-                color: Color(0xFF888899), size: 20),
-            label: const Text(
-              'Paylaşımı Durdur',
-              style: TextStyle(fontSize: 18, color: Color(0xFF888899)),
-            ),
-          ),
-        ] else
-          Text(
-            'Butona bas, $akrabaIsmi ekranını görerek yardım etsin.',
-            style: const TextStyle(fontSize: 18, color: Color(0xFF666688)),
-            textAlign: TextAlign.center,
-          ),
-      ],
-    );
+  String _zamanFormatla(int ts) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(ts);
+    final gun = dt.day.toString().padLeft(2, '0');
+    final ay = dt.month.toString().padLeft(2, '0');
+    final saat = dt.hour.toString().padLeft(2, '0');
+    final dk = dt.minute.toString().padLeft(2, '0');
+    return '$gun.$ay.${dt.year} $saat:$dk';
   }
-
-  Color _butonRengi() {
-    if (islemDevamEdiyor) return const Color(0xFF1565C0);
-    if (webrtcDurum == WebRtcDurum.bagli || webrtcDurum == WebRtcDurum.ekranPaylasiliyor) {
-      return const Color(0xFF2E7D32); // Yeşil
-    }
-    if (cagriYapildiMi) {
-      return const Color(0xFF1A5276); // Bekleme
-    }
-    return const Color(0xFFE53935); // Kırmızı
-  }
-
-  String _butonMetni() {
-    if (islemDevamEdiyor) return 'BAĞLANIYOR...';
-    if (webrtcDurum == WebRtcDurum.bagli) {
-      return 'EKRAN PAYLAŞILIYOR';
-    }
-    if (webrtcDurum == WebRtcDurum.ekranPaylasiliyor) {
-      return 'BAĞLANTI HAZIR';
-    }
-    if (cagriYapildiMi) {
-      return 'BEKLİYORUM...';
-    }
-    return '${akrabaIsmi.toUpperCase()}\'İ ÇAĞIR';
-  }
-}
-
-class _ErisislebilirlikUyarisi extends StatelessWidget {
-  final VoidCallback onAc;
-  const _ErisislebilirlikUyarisi({required this.onAc});
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(16),
+      width: double.infinity,
+      padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: const Color(0xFFFF6F00).withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-            color: const Color(0xFFFF6F00).withValues(alpha: 0.4)),
-      ),
-      child: Row(
-        children: [
-          const Icon(Icons.accessibility_new,
-              color: Color(0xFFFF6F00), size: 28),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Uzaktan kontrol için izin gerekli',
-                  style: TextStyle(
-                      color: Color(0xFFFF6F00),
-                      fontWeight: FontWeight.bold,
-                      fontSize: 14),
-                ),
-                const SizedBox(height: 4),
-                const Text(
-                  'Akrabanızın size yardım edebilmesi için erişilebilirlik iznini etkinleştirin.',
-                  style: TextStyle(color: Color(0xFFCCCCDD), fontSize: 13),
-                ),
-                const SizedBox(height: 8),
-                GestureDetector(
-                  onTap: onAc,
-                  child: const Text(
-                    'Ayarları Aç →',
-                    style: TextStyle(
-                        color: Color(0xFFFF6F00),
-                        fontWeight: FontWeight.bold,
-                        fontSize: 14),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _BaglantiDurumuKarti extends StatelessWidget {
-  final WebRtcDurum durum;
-  final String akrabaIsmi;
-  const _BaglantiDurumuKarti(
-      {required this.durum, required this.akrabaIsmi});
-
-  @override
-  Widget build(BuildContext context) {
-    final bagli = durum == WebRtcDurum.bagli;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-      decoration: BoxDecoration(
-        color: (bagli ? const Color(0xFF4CAF50) : const Color(0xFF4A90D9))
-            .withValues(alpha: 0.15),
+        color: const Color(0xFF16213E),
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: (bagli ? const Color(0xFF4CAF50) : const Color(0xFF4A90D9))
-              .withValues(alpha: 0.3),
-        ),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(
-            bagli ? Icons.link_rounded : Icons.hourglass_empty_rounded,
-            color: bagli ? const Color(0xFF4CAF50) : const Color(0xFF4A90D9),
-            size: 22,
-          ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              bagli
-                  ? '$akrabaIsmi bağlandı — ekranınızı görüyor ve yardım edebilir.'
-                  : '$akrabaIsmi\'e haber verildi, bağlanmasını bekliyorum...',
-              style: TextStyle(
-                fontSize: 17,
-                color: bagli
-                    ? const Color(0xFF4CAF50)
-                    : const Color(0xFF4A90D9),
-                fontWeight: FontWeight.w500,
+          const Row(
+            children: [
+              Icon(Icons.history_rounded, color: Color(0xFF4A90D9), size: 20),
+              SizedBox(width: 8),
+              Text(
+                'Son Uzaktan Destek Bağlantıları',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
-              textAlign: TextAlign.center,
-            ),
+            ],
           ),
+          const SizedBox(height: 12),
+          for (final item in gecmis)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    item.relativeName,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 14,
+                    ),
+                  ),
+                  Text(
+                    _zamanFormatla(item.timestamp),
+                    style: const TextStyle(
+                      color: Color(0xFF8899BB),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
         ],
       ),
-    );
-  }
-}
-
-class _HataMesaji extends StatelessWidget {
-  const _HataMesaji();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Icon(Icons.wifi_off_rounded, size: 72, color: Color(0xFF444466)),
-        SizedBox(height: 16),
-        Text('İnternet bağlantısı yok',
-            style: TextStyle(fontSize: 22, color: Color(0xFF666688)),
-            textAlign: TextAlign.center),
-        SizedBox(height: 8),
-        Text('Bağlantı sağlandığında otomatik güncellenecek.',
-            style: TextStyle(fontSize: 16, color: Color(0xFF444466)),
-            textAlign: TextAlign.center),
-      ],
     );
   }
 }

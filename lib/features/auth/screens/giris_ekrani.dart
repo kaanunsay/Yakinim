@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/services/auth_service.dart';
 import '../../../core/services/notification_service.dart';
-import '../../yasli/screens/yasli_ana_sayfa.dart' show YasliAnaSayfa, akrabaIsmiProvider;
+import '../../yasli/screens/yasli_ana_sayfa.dart' show YasliAnaSayfa, akrabaIsimleriProvider;
 import '../../akraba/screens/akraba_ana_sayfa.dart' show AkrabaAnaSayfa, eslesmeKoduProvider, kullaniciIsmiProvider;
 
 class GirisEkrani extends ConsumerStatefulWidget {
@@ -18,7 +18,7 @@ class _GirisEkraniState extends ConsumerState<GirisEkrani> {
   final kodController = TextEditingController();
   bool yukleniyor = false;
   String? hata;
-  String? olusturulanKod; // Akraba için oluşturulan kod
+  String? olusturulanKod; // Akraba veya yaşlı için oluşturulan kod
 
   @override
   void dispose() {
@@ -33,8 +33,9 @@ class _GirisEkraniState extends ConsumerState<GirisEkrani> {
       return;
     }
 
-    if (seciliRol == 'yasli' && kodController.text.trim().length != 6) {
-      setState(() => hata = 'Lütfen 6 haneli kodu girin.');
+    final girilenKod = kodController.text.trim();
+    if (girilenKod.isNotEmpty && girilenKod.length != 6) {
+      setState(() => hata = 'Lütfen 6 haneli kodu eksiksiz girin veya boş bırakın.');
       return;
     }
 
@@ -45,41 +46,66 @@ class _GirisEkraniState extends ConsumerState<GirisEkrani> {
 
     try {
       if (seciliRol == 'akraba') {
-        final kod = await AuthService.akrabaKayit(isimController.text.trim());
-        // FCM hatası kayıt akışını kesmemeli (simülatörde FCM çalışmaz)
-        try {
-          await NotificationService.baslat('akraba');
-        } catch (fcmHata) {
-          debugPrint('FCM başlatılamadı (simülatörde normal): $fcmHata');
-        }
-        setState(() {
-          olusturulanKod = kod;
-          yukleniyor = false;
-        });
-      } else {
-        final basarili = await AuthService.yasliKayit(
-          isimController.text.trim(),
-          kodController.text.trim(),
-        );
-
-        if (!basarili) {
+        if (girilenKod.length == 6) {
+          // Akraba doğrudan yaşlının ürettiği kodu girdi
+          await AuthService.akrabaKayit(
+            isimController.text.trim(),
+            yasliKodu: girilenKod,
+          );
+          try {
+            await NotificationService.baslat('akraba');
+          } catch (fcmHata) {
+            debugPrint('FCM başlatılamadı (simülatörde normal): $fcmHata');
+          }
+          ref.invalidate(eslesmeKoduProvider);
+          ref.invalidate(kullaniciIsmiProvider);
+          ref.invalidate(akrabaIsimleriProvider);
+          if (mounted) {
+            Navigator.pushReplacement(
+              context,
+              MaterialPageRoute(builder: (_) => const AkrabaAnaSayfa()),
+            );
+          }
+        } else {
+          final kod = await AuthService.akrabaKayit(isimController.text.trim());
+          try {
+            await NotificationService.baslat('akraba');
+          } catch (fcmHata) {
+            debugPrint('FCM başlatılamadı (simülatörde normal): $fcmHata');
+          }
           setState(() {
-            hata = 'Kod bulunamadı. Lütfen kontrol edin.';
+            olusturulanKod = kod;
             yukleniyor = false;
           });
-          return;
+        }
+      } else {
+        // Yaşlı kaydı: Kod girilmişse doğrula, girilmemişse yaşlı cihazında benzersiz kod üret
+        if (girilenKod.isEmpty) {
+          await AuthService.yasliKendiKoduIleKayit(isimController.text.trim());
+        } else {
+          final basarili = await AuthService.yasliKayit(
+            isimController.text.trim(),
+            girilenKod,
+          );
+
+          if (!basarili) {
+            setState(() {
+              hata = 'Kod bulunamadı. Lütfen kontrol edin.';
+              yukleniyor = false;
+            });
+            return;
+          }
         }
 
-        // FCM hatası kayıt akışını kesmemeli
         try {
           await NotificationService.baslat('yasli');
         } catch (fcmHata) {
           debugPrint('FCM başlatılamadı (simülatörde normal): $fcmHata');
         }
-        
+
         ref.invalidate(eslesmeKoduProvider);
         ref.invalidate(kullaniciIsmiProvider);
-        ref.invalidate(akrabaIsmiProvider);
+        ref.invalidate(akrabaIsimleriProvider);
 
         if (mounted) {
           Navigator.pushReplacement(
@@ -110,7 +136,7 @@ class _GirisEkraniState extends ConsumerState<GirisEkrani> {
                     onward: () {
                       ref.invalidate(eslesmeKoduProvider);
                       ref.invalidate(kullaniciIsmiProvider);
-                      ref.invalidate(akrabaIsmiProvider);
+                      ref.invalidate(akrabaIsimleriProvider);
                       Navigator.pushReplacement(
                         context,
                         MaterialPageRoute(
@@ -171,7 +197,7 @@ class _RolSecimi extends StatelessWidget {
         _RolKarti(
           ikon: Icons.elderly_rounded,
           baslik: 'Yardıma İhtiyacım Var',
-          aciklama: 'Yakınımdan yardım isteyeceğim',
+          aciklama: 'Host / Yaşlı Modu (Uzaktan destek alacağım)',
           renk: const Color(0xFFE53935),
           onTap: () => onSecim('yasli'),
         ),
@@ -182,7 +208,7 @@ class _RolSecimi extends StatelessWidget {
         _RolKarti(
           ikon: Icons.favorite_rounded,
           baslik: 'Yardım Edeceğim',
-          aciklama: 'Yakınımı takip edeceğim',
+          aciklama: 'Client / Yakın Modu (Uzaktan bağlanacağım)',
           renk: const Color(0xFF4A90D9),
           onTap: () => onSecim('akraba'),
         ),
@@ -288,7 +314,7 @@ class _KayitFormu extends StatelessWidget {
         ),
         const SizedBox(height: 20),
         Text(
-          rol == 'akraba' ? 'Yardım Eden' : 'Yardıma İhtiyacım Var',
+          rol == 'akraba' ? 'Yardım Eden (Yakın Modu)' : 'Yaşlı Modu (Host)',
           style: const TextStyle(
               fontSize: 28,
               fontWeight: FontWeight.bold,
@@ -297,12 +323,12 @@ class _KayitFormu extends StatelessWidget {
         const SizedBox(height: 8),
         Text(
           rol == 'akraba'
-              ? 'Bilgilerini gir, eşleşme kodunu yakınınla paylaş.'
-              : 'Bilgilerini gir, akrabanın verdiği kodu gir.',
+              ? 'İsmini gir; yaşlının 6 haneli kodu varsa yaz veya yeni kod üretmek için boş bırak.'
+              : 'İsmini gir; yakınının verdiği kodu yaz veya kendi cihaz kodunu üretmek için boş bırak.',
           style:
               const TextStyle(fontSize: 15, color: Color(0xFF888899)),
         ),
-        const SizedBox(height: 40),
+        const SizedBox(height: 36),
 
         // İsim alanı
         _InputAlani(
@@ -312,18 +338,15 @@ class _KayitFormu extends StatelessWidget {
           renk: renk,
         ),
 
-        // Yaşlı için kod alanı
-        if (rol == 'yasli') ...[
-          const SizedBox(height: 16),
-          _InputAlani(
-            controller: kodController,
-            label: 'Eşleşme Kodu (6 hane)',
-            ikon: Icons.key_rounded,
-            renk: renk,
-            sayisal: true,
-            maxLength: 6,
-          ),
-        ],
+        const SizedBox(height: 16),
+        _InputAlani(
+          controller: kodController,
+          label: 'Eşleşme Kodu (6 hane - opsiyonel)',
+          ikon: Icons.key_rounded,
+          renk: renk,
+          sayisal: true,
+          maxLength: 6,
+        ),
 
         if (hata != null) ...[
           const SizedBox(height: 16),

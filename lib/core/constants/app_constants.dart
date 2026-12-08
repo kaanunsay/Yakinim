@@ -2,35 +2,32 @@ class AppConstants {
   static const String databaseURL =
       'https://yakinim-2d372-default-rtdb.europe-west1.firebasedatabase.app';
 
-  // Firebase veritabanı path'leri — eşleşme kodu ile kişiye özel
+  // Firebase veritabanı path'leri — eşleşme kodu ve trusted pairing ile kişiye özel
   static const String kullanicilarPath = 'kullanicilar';
-  static const String cagriPath = 'cagri'; // kullanicilar/$kod/cagri
+  static const String pairingsPath = 'pairings'; // pairings/{elderId}/{relativeId}
   static const String webrtcPath = 'webrtc'; // kullanicilar/$kod/webrtc (signaling)
   static const String istekPath = 'istek'; // kullanicilar/$kod/istek (akraba bağlantı isteği)
 
-  // Çağrı / durum anahtarları
-  static const String cagriDurumuKey = 'cagri_durumu';
-  static const String mesajKey = 'mesaj';
+  // Genel anahtarlar
   static const String zamanKey = 'zaman';
   static const String fcmTokenKey = 'fcm_token';
+  static const String trustedTokenKey = 'trustedToken';
 
   // WebRTC sinyal anahtarları
-  static const String webrtcKanalKey = 'webrtc_kanal'; // Firebase'de oturum ID'si
   static const String sdpOfferKey = 'offer';
   static const String sdpAnswerKey = 'answer';
   static const String iceCandidatesKey = 'ice_candidates';
 
   static const String appAdi = 'Yakınım';
 
-  // WebRTC bağlantı isteği anahtarı (akraba → Firebase → yaşlı)
-  static const String webrtcIstekKey = 'istek'; // kullanicilar/$kod/webrtc/istek
-  static const String webrtcIstekDurumKey = 'durum'; // 'baglan' | 'iptal'
-
   // SharedPreferences anahtarları
   static const String prefKullaniciId = 'kullanici_id';
   static const String prefKullaniciRol = 'kullanici_rol';
   static const String prefKullaniciIsim = 'kullanici_isim';
   static const String prefEslesmeKodu = 'eslesme_kodu';
+  static const String prefTrustedToken = 'trusted_token';
+  /// Yaşlı cihazında kendi benzersiz kodu (Yakınların yaşlı kodunu girerek eşleşebilmesi için)
+  static const String prefYasliKendiKodu = 'yasli_kendi_kodu';
   /// Yaşlı cihazında tüm akraba kodlarının JSON listesi: '["123456","789012"]'
   static const String prefEslesmeKodlari = 'eslesme_kodlari';
 
