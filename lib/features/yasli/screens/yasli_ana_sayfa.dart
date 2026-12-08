@@ -211,9 +211,20 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
     setState(() => _yeniAkrabaEkleniyor = false);
   }
 
+  final _durdurKilidi = IslemKilidi(bekleme: const Duration(seconds: 2));
+
   Future<void> _aktifPaylasimiDurdur() async {
+    await _durdurKilidi.calistir(_aktifPaylasimiDurdurIc);
+  }
+
+  Future<void> _aktifPaylasimiDurdurIc() async {
     HapticFeedback.heavyImpact();
-    await WebRtcService.oturumuKapat(localStreamDaDurdur: true);
+    await Guvenli.dene<void>(
+      'paylasimiDurdur',
+      WebRtcService.paylasimiDurdur,
+      varsayilan: null,
+      zamanAsimi: const Duration(seconds: 20),
+    );
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(

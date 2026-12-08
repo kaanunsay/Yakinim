@@ -6,6 +6,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../../../core/models/kullanici_model.dart';
 import '../../../core/services/firebase_service.dart';
 import '../../../core/services/webrtc_service.dart';
+import '../../../core/utils/guvenli.dart';
 
 /// Kontrol modu — akrabanın şu an ne yapacağını belirler
 enum KontrolModu { dokunma, kaydirma, klavye }
@@ -32,7 +33,8 @@ class RemoteControlScreen extends StatefulWidget {
   State<RemoteControlScreen> createState() => _RemoteControlScreenState();
 }
 
-class _RemoteControlScreenState extends State<RemoteControlScreen> {
+class _RemoteControlScreenState extends State<RemoteControlScreen>
+    with WidgetsBindingObserver {
   final RTCVideoRenderer _renderer = RTCVideoRenderer();
   bool _baglaniyor = true;
   bool _bagli = false;
@@ -47,6 +49,10 @@ class _RemoteControlScreenState extends State<RemoteControlScreen> {
   StreamSubscription<int?>? _pingSub;
   StreamSubscription<KullaniciModel?>? _yasliSub;
   Timer? _pingTimer;
+
+  /// Yenile / kalite butonlarına arka arkaya basılmasını engeller
+  final _yenidenBaglanKilidi = IslemKilidi(bekleme: const Duration(seconds: 2));
+  bool _kapaniyor = false;
 
   // Kaydırma için başlangıç ve son konum
   Offset? _swipeBaslangic;
@@ -64,11 +70,28 @@ class _RemoteControlScreenState extends State<RemoteControlScreen> {
   void initState() {
     super.initState();
     _yasliModel = widget.ilkYasliModel;
+    WidgetsBinding.instance.addObserver(this);
     _initRenderer();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Sekme / uygulama geri gelince bağlantı kopmuşsa sessizce yeniden bağlan
+    if (state == AppLifecycleState.resumed &&
+        mounted &&
+        !_kapaniyor &&
+        !_bagli &&
+        WebRtcService.durum != WebRtcDurum.baglaniyor) {
+      _yenidenBaglan();
+    }
+  }
+
   Future<void> _initRenderer() async {
-    await _renderer.initialize();
+    try {
+      await _renderer.initialize();
+    } catch (e) {
+      Guvenli.logla('renderer.initialize', e);
+    }
     try {
       _renderer.muted = true; // Autoplay engeline takılmamak için sessize al
     } catch (_) {}
@@ -133,22 +156,36 @@ class _RemoteControlScreenState extends State<RemoteControlScreen> {
   }
 
   Future<void> _yenidenBaglan() async {
+    await _yenidenBaglanKilidi.calistir(_yenidenBaglanIc);
+  }
+
+  Future<void> _yenidenBaglanIc() async {
+    if (!mounted || _kapaniyor) return;
     HapticFeedback.mediumImpact();
     setState(() {
       _baglaniyor = true;
       _bagli = false;
     });
-    final yeniSessionId = await FirebaseService.baglantiIstegiGonder(
-      widget.eslesmeKodu,
-      kalite: _kalite == VideoKalitesi.hd ? 'hd' : 'akici',
-    );
-    await WebRtcService.izleyiciOlarakBaglan(
-      eslesmeKodu: widget.eslesmeKodu,
-      sessionId: yeniSessionId,
-    );
+    try {
+      final yeniSessionId = await FirebaseService.baglantiIstegiGonder(
+        widget.eslesmeKodu,
+        kalite: _kalite == VideoKalitesi.hd ? 'hd' : 'akici',
+      );
+      if (!mounted || _kapaniyor) return;
+      await WebRtcService.izleyiciOlarakBaglan(
+        eslesmeKodu: widget.eslesmeKodu,
+        sessionId: yeniSessionId,
+      );
+    } catch (e) {
+      Guvenli.logla('yenidenBaglan', e);
+      if (mounted) {
+        setState(() => _baglaniyor = false);
+      }
+    }
   }
 
   Future<void> _kaliteDegistir() async {
+    if (_yenidenBaglanKilidi.mesgul) return;
     final yeni = _kalite == VideoKalitesi.akici
         ? VideoKalitesi.hd
         : VideoKalitesi.akici;
@@ -157,8 +194,21 @@ class _RemoteControlScreenState extends State<RemoteControlScreen> {
     await _yenidenBaglan();
   }
 
+  /// Ekrandan hangi yolla çıkılırsa çıkılsın (geri butonu, sistem geri hareketi,
+  /// tarayıcı geri tuşu) oturum kapatılır ve otomatik yeniden bağlanma durur.
+  void _oturumuKapat() {
+    if (_kapaniyor) return;
+    _kapaniyor = true;
+    Guvenli.arkaPlanda(
+      'oturumuKapat',
+      () => WebRtcService.oturumuKapat(eslesmeKodu: widget.eslesmeKodu),
+    );
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _oturumuKapat();
     _pingTimer?.cancel();
     _durumSub?.cancel();
     _streamSub?.cancel();
@@ -295,13 +345,9 @@ class _RemoteControlScreenState extends State<RemoteControlScreen> {
                   sarjOluyor: _yasliModel?.sarjOluyor == true,
                   kalite: _kalite,
                   pingMs: _pingMs,
-                  onGeri: () async {
-                    await WebRtcService.oturumuKapat(
-                        eslesmeKodu: widget.eslesmeKodu);
-                    if (mounted) {
-                      // ignore: use_build_context_synchronously
-                      Navigator.pop(context);
-                    }
+                  onGeri: () {
+                    _oturumuKapat();
+                    Navigator.maybePop(context);
                   },
                   onYenile: _yenidenBaglan,
                   onKaliteDegistir: _kaliteDegistir,

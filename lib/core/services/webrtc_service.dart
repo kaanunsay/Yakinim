@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +9,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../constants/app_constants.dart';
+import '../utils/guvenli.dart';
 import 'firebase_service.dart';
 
 /// WebRTC bağlantı durumu
@@ -25,55 +27,98 @@ enum VideoKalitesi {
   hd,    // 720x1280 @ 24fps, ~800 kbps (Yüksek netlik / küçük yazıları okuma)
 }
 
-/// Tek bir akraba bağlantısının tutulduğu yapı
+/// Tek bir eşler arası bağlantının tutulduğu yapı
 class _AkrabaBaglantisi {
   final RTCPeerConnection pc;
   RTCDataChannel? dataChannel;
   StreamSubscription? answerSub;
   StreamSubscription? iceSub;
+  StreamSubscription? kapatildiSub;
+
+  /// Uzak açıklama (offer/answer) uygulanmadan gelen ICE adayları burada bekler.
+  final List<RTCIceCandidate> bekleyenUzakAdaylar = [];
+  bool uzakAciklamaVar = false;
+
+  /// Offer Firebase'e yazılmadan üretilen yerel ICE adayları (yaşlı tarafı).
+  final List<RTCIceCandidate> bekleyenYerelAdaylar = [];
+  bool offerYazildi = false;
+
+  bool kapandi = false;
 
   _AkrabaBaglantisi({required this.pc});
 
+  Future<void> uzakAdayEkle(RTCIceCandidate aday) async {
+    if (!uzakAciklamaVar) {
+      bekleyenUzakAdaylar.add(aday);
+      return;
+    }
+    await pc.addCandidate(aday);
+  }
+
+  Future<void> bekleyenUzakAdaylariUygula() async {
+    uzakAciklamaVar = true;
+    final liste = List.of(bekleyenUzakAdaylar);
+    bekleyenUzakAdaylar.clear();
+    for (final aday in liste) {
+      try {
+        await pc.addCandidate(aday);
+      } catch (e) {
+        Guvenli.logla('bekleyen ICE adayı', e);
+      }
+    }
+  }
+
   Future<void> kapat() async {
+    if (kapandi) return;
+    kapandi = true;
     await answerSub?.cancel();
     await iceSub?.cancel();
-    await dataChannel?.close();
-    await pc.close();
+    await kapatildiSub?.cancel();
+    try {
+      await dataChannel?.close();
+    } catch (_) {}
+    try {
+      await pc.close();
+    } catch (_) {}
   }
 }
 
 /// WebRTC Servisi — Yakınım Uzaktan Ekran Görüntüleme ve Kontrol
 ///
-/// Yaşlı tarafı (Host):
-///   1. [istekleriniDinlemeBaslat] → Arka planda ("Yakınım Koruma Aktif") gelen sinyali dinler
-///   2. [ekranPaylasimBaslatCoklu] → Trusted pairing doğrulandıktan sonra MediaProjection ile ekranı aktarır
-///   3. Her bağlanan yakın için ayrı RTCPeerConnection oluşturur ve DataChannel üzerinden jestleri uygular
+/// Yaşlı tarafı (Host, Android):
+///   1. [istekleriniDinlemeBaslat] → gelen bağlantı isteğini dinler (aynı anda tek işlem)
+///   2. [ekranPaylasimBaslatCoklu] → MediaProjection ile ekranı aktarır
+///   3. DataChannel üzerinden gelen jestleri AccessibilityService ile uygular
 ///
-/// Yakın tarafı (Client):
-///   1. [izleyiciOlarakBaglan] → Tek tıkla (onaysız) SDP offer alır, answer yazar ve P2P oturumu başlatır
-///   2. [kontrolKomutuGonder] → `tap`, `long_tap`, `swipe`, `scroll`, `key`, `text` komutlarını DataChannel ile gönderir
+/// Yakın tarafı (Client, Web/Android):
+///   1. [izleyiciOlarakBaglan] → offer alır, answer yazar, P2P oturumu başlatır
+///   2. [kontrolKomutuGonder] → `tap`, `long_tap`, `swipe`, `scroll`, `key`, `text`
 class WebRtcService {
   static const _remoteControlChannel = MethodChannel('yakinim/remote_control');
   static const _mediaProjectionChannel =
       MethodChannel('yakinim/media_projection');
 
-  // Çoklu akraba: kod → bağlantı nesnesi
+  /// Akraba tarafındaki tek bağlantının anahtarı
+  static const _akrabaAnahtar = '_akraba_yerel';
+
+  /// Bu süreden eski bağlantı istekleri yok sayılır (uygulama geç açıldıysa vb.)
+  static const _istekGecerlilikMs = 90000;
+
+  // kod → bağlantı nesnesi (yaşlı tarafı) / _akraba_yerel (akraba tarafı)
   static final Map<String, _AkrabaBaglantisi> _baglantiler = {};
   static MediaStream? _localStream;
 
-  // İstek dinleyicileri (yaşlı tarafı — tüm kodlar için)
+  // İstek dinleyicileri (yaşlı tarafı)
   static final List<StreamSubscription> _istekSublar = [];
   // Offer bekleme dinleyicisi (akraba tarafı)
   static StreamSubscription? _offerBeklemeSub;
 
-  static final _durumController =
-      StreamController<WebRtcDurum>.broadcast();
+  static final _durumController = StreamController<WebRtcDurum>.broadcast();
   static final _uzakStreamController =
       StreamController<MediaStream?>.broadcast();
   static final _kontrolKomutController =
       StreamController<Map<String, dynamic>>.broadcast();
-  static final _pingMsController =
-      StreamController<int?>.broadcast();
+  static final _pingMsController = StreamController<int?>.broadcast();
 
   /// Bağlantı durumu stream'i
   static Stream<WebRtcDurum> get durumStream => _durumController.stream;
@@ -95,11 +140,21 @@ class WebRtcService {
   static VideoKalitesi? _aktifStreamKalitesi;
   static int? _sonPingMs;
 
-  // İstemci tarafı otomatik yeniden bağlanma (auto-recovery) durumu
+  // Yaşlı tarafı: aynı anda tek istek işlenir, aynı oturum iki kez işlenmez
+  static bool _istekIsleniyor = false;
+  static String? _sonIslenenSessionId;
+  static ({String kod, Map data, List<String> kodlar})? _bekleyenIstek;
+
+  // Akraba tarafı otomatik yeniden bağlanma (auto-recovery) durumu
   static bool _izleyiciOturumuAktif = false;
+  static bool _yenidenBaglanmaSuruyor = false;
   static int _autoReconnectDeneme = 0;
-  static const int _maksAutoReconnectDeneme = 2;
+  static const int _maksAutoReconnectDeneme = 3;
   static Timer? _reconnectGraceTimer;
+
+  // TURN/STUN sunucuları (Cloud Function'dan, 1 saat önbellekli)
+  static List<Map<String, dynamic>>? _iceOnbellek;
+  static DateTime _iceOnbellekZamani = DateTime.fromMillisecondsSinceEpoch(0);
 
   static WebRtcDurum get durum => _durum;
   static MediaStream? get uzakStream => _uzakStream;
@@ -189,24 +244,88 @@ class WebRtcService {
     );
   }
 
+  static DatabaseReference _istekRef(String eslesmeKodu) {
+    return FirebaseService.database.ref(
+      '${AppConstants.kullanicilarPath}/$eslesmeKodu/${AppConstants.istekPath}',
+    );
+  }
+
   static void _setDurum(WebRtcDurum yeni) {
     _durum = yeni;
-    _durumController.add(yeni);
+    if (!_durumController.isClosed) _durumController.add(yeni);
+  }
+
+  static RTCIceCandidate? _adayOku(Object? deger) {
+    if (deger is! Map) return null;
+    final candidate = deger['candidate'];
+    if (candidate is! String) return null;
+    final idx = deger['sdpMLineIndex'];
+    return RTCIceCandidate(
+      candidate,
+      deger['sdpMid']?.toString(),
+      idx is num ? idx.toInt() : null,
+    );
+  }
+
+  static Map<String, dynamic> _adayMap(RTCIceCandidate c, String kaynak) => {
+        'candidate': c.candidate,
+        'sdpMid': c.sdpMid,
+        'sdpMLineIndex': c.sdpMLineIndex,
+        'kaynak': kaynak,
+      };
+
+  /// TURN sunucularını Cloud Function'dan alır (oda üyesi olduğumuz doğrulanır).
+  /// Alınamazsa STUN + varsayılan listeyle devam edilir; bağlantı yine denenir.
+  static Future<List<Map<String, dynamic>>> _iceSunuculari(String kod) async {
+    final taze = DateTime.now().difference(_iceOnbellekZamani) <
+        const Duration(minutes: 50);
+    if (_iceOnbellek != null && taze) return _iceOnbellek!;
+
+    final sonuc = await Guvenli.dene<List<Map<String, dynamic>>?>(
+      'turnSunuculari',
+      () async {
+        final cevap = await FirebaseFunctions.instanceFor(
+          region: AppConstants.functionsBolge,
+        ).httpsCallable('turnSunuculari').call({'kod': kod}).timeout(
+              const Duration(seconds: 6),
+            );
+        final data = cevap.data;
+        if (data is! Map || data['iceServers'] is! List) return null;
+        final liste = (data['iceServers'] as List)
+            .whereType<Map>()
+            .map((m) => Map<String, dynamic>.from(m))
+            .toList();
+        return liste.isEmpty ? null : liste;
+      },
+      varsayilan: null,
+    );
+
+    if (sonuc != null) {
+      _iceOnbellek = [
+        ...sonuc,
+        // STUN yedekleri her durumda kalsın
+        ...AppConstants.iceServers
+            .where((s) => s['urls'].toString().startsWith('stun:')),
+      ];
+      _iceOnbellekZamani = DateTime.now();
+      return _iceOnbellek!;
+    }
+    return AppConstants.iceServers;
   }
 
   // ─── YAŞLI: Ekran paylaşımını başlat (tek akraba) ──────────────────────────
 
-  /// Yaşlı cihazdan çağrılır (tek akraba ile eski akış — geriye dönük uyumluluk).
+  /// Tek akraba ile ekran paylaşımı (geriye dönük uyumluluk).
   static Future<bool> ekranPaylasimBaslat({
     required String eslesmeKodu,
   }) async {
     return ekranPaylasimBaslatCoklu(eslesmeKodlari: [eslesmeKodu]);
   }
 
-  // ─── YAŞLI: Çoklu akraba için ekran paylaşımı ───────────────────────────────
+  // ─── YAŞLI: Ekran paylaşımı ─────────────────────────────────────────────────
 
-  /// Birden fazla akraba kodu ile ekran paylaşımı başlatır.
-  /// Tek bir MediaStream oluşturulur; her akraba için ayrı RTCPeerConnection açılır.
+  /// Ekran paylaşımı başlatır. Tek bir MediaStream oluşturulur;
+  /// her kod için ayrı RTCPeerConnection açılır.
   static Future<bool> ekranPaylasimBaslatCoklu({
     required List<String> eslesmeKodlari,
     String? hedefKod,
@@ -220,13 +339,22 @@ class WebRtcService {
           _aktifStreamKalitesi != null && _aktifStreamKalitesi != _kalite;
 
       // Ekran stream'inin hayatta ve aktif olup olmadığını kontrol et
-      bool streamAktif = !kaliteDegisti &&
+      final streamAktif = !kaliteDegisti &&
           _localStream != null &&
           _localStream!.getTracks().isNotEmpty &&
           _localStream!.getVideoTracks().any((t) => t.enabled);
 
       if (!streamAktif) {
-        await _localStream?.dispose();
+        // Kalite değişiminde eski stream'i kullanan bağlantılar da yenilenmeli
+        if (kaliteDegisti) {
+          for (final b in _baglantiler.values) {
+            await b.kapat();
+          }
+          _baglantiler.clear();
+        }
+        try {
+          await _localStream?.dispose();
+        } catch (_) {}
         _localStream = null;
 
         // Android 10–15: Arka plandaysa uygulamayı öne getir ve güvenli otomatik onayı kur
@@ -234,7 +362,7 @@ class WebRtcService {
         await projectionOtomatikOnayKur(durationMs: 15000);
 
         final isHd = _kalite == VideoKalitesi.hd;
-        debugPrint('🎬 Ekran yakalama servisi başlatılıyor (getDisplayMedia, HD: $isHd)...');
+        debugPrint('🎬 Ekran yakalama başlatılıyor (getDisplayMedia, HD: $isHd)...');
         _localStream = await navigator.mediaDevices.getDisplayMedia({
           'video': {
             'width': isHd ? 720 : 480,
@@ -242,7 +370,7 @@ class WebRtcService {
             'frameRate': isHd ? 24 : 15,
           },
           'audio': false,
-        });
+        }).timeout(const Duration(seconds: 30));
 
         if (_localStream == null || _localStream!.getTracks().isEmpty) {
           debugPrint('⚠️ MediaProjection izni reddedildi veya stream alınamadı');
@@ -254,79 +382,89 @@ class WebRtcService {
 
       _setDurum(WebRtcDurum.ekranPaylasiliyor);
 
-      // Her akraba için bağlantı aç (yeniden bağlanan akraba varsa eski oturumu yenile)
       for (final kod in eslesmeKodlari) {
-        final buKodSessionId = (hedefKod == null || hedefKod == kod) ? sessionId : null;
-        if (_baglantiler.containsKey(kod)) {
-          final eski = _baglantiler[kod]!;
+        final buKodSessionId =
+            (hedefKod == null || hedefKod == kod) ? sessionId : null;
+        final eski = _baglantiler[kod];
+        if (eski != null) {
           final state = eski.pc.connectionState;
-          if (!kaliteDegisti &&
-              hedefKod != kod &&
+          if (hedefKod != kod &&
               (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected ||
-                  state == RTCPeerConnectionState.RTCPeerConnectionStateConnecting)) {
+                  state ==
+                      RTCPeerConnectionState.RTCPeerConnectionStateConnecting)) {
             continue;
           }
-          await eski.kapat();
           _baglantiler.remove(kod);
+          await eski.kapat();
         }
         await _yasliAkrabaBaglantisiOlustur(kod, sessionId: buKodSessionId);
       }
 
       return true;
-    } catch (e) {
-      debugPrint('❌ WebRTC ekran paylaşımı başlatma hatası: $e');
+    } catch (e, st) {
+      Guvenli.logla('ekranPaylasimBaslatCoklu', e, st);
       _setDurum(WebRtcDurum.hata);
       return false;
     }
   }
 
-  /// Belirli bir akraba kodu için yaşlı tarafında offer oluşturur ve Firebase'e yazar
+  /// Belirli bir kod için yaşlı tarafında offer oluşturur ve Firebase'e yazar
   static Future<void> _yasliAkrabaBaglantisiOlustur(
     String eslesmeKodu, {
     String? sessionId,
   }) async {
+    _AkrabaBaglantisi? baglanti;
     try {
-      final pc = await _peerConnectionOlustur();
+      final pc = await _peerConnectionOlustur(eslesmeKodu);
+      final b = _AkrabaBaglantisi(pc: pc);
+      baglanti = b;
+      _baglantiler[eslesmeKodu] = b;
+
+      bool guncelMi() => identical(_baglantiler[eslesmeKodu], b) && !b.kapandi;
 
       pc.onConnectionState = (state) {
         debugPrint('🔗 RTCConnectionState ($eslesmeKodu): $state');
+        // Kapatılmış/yerine yenisi açılmış eski bağlantının olayları yok sayılır
+        if (!guncelMi()) return;
         if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
           _setDurum(WebRtcDurum.bagli);
-        } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
-          // Geçici ağ dalgalanmalarında önce ICE restart dene, 5 saniye sonra hâlâ kopuksa temizle
-          try {
-            pc.restartIce();
-          } catch (_) {}
-          Future.delayed(const Duration(seconds: 5), () {
-            final guncel = _baglantiler[eslesmeKodu]?.pc.connectionState;
-            if (guncel == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
+        } else if (state ==
+            RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+          // Geçici dalgalanma: önce ICE restart; 10 sn sonra hâlâ kopuksa temizle
+          Guvenli.arkaPlanda('restartIce', () => pc.restartIce());
+          Future.delayed(const Duration(seconds: 10), () {
+            if (!guncelMi()) return;
+            final guncel = pc.connectionState;
+            if (guncel ==
+                    RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
                 guncel == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-              oturumuKapat(eslesmeKodu: eslesmeKodu, localStreamDaDurdur: false);
+              Guvenli.arkaPlanda(
+                'oturumuKapat(gecikmeli)',
+                () => _yasliBaglantisiniKapat(eslesmeKodu, b),
+              );
             }
           });
-        } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
-            state == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
-          debugPrint('🔌 Akraba bağlantısı koptu/kapandı ($eslesmeKodu). Temizleniyor...');
-          oturumuKapat(eslesmeKodu: eslesmeKodu, localStreamDaDurdur: false);
+        } else if (state ==
+            RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+          debugPrint('🔌 Akraba bağlantısı koptu ($eslesmeKodu). Temizleniyor...');
+          Guvenli.arkaPlanda(
+            'oturumuKapat(failed)',
+            () => _yasliBaglantisiniKapat(eslesmeKodu, b),
+          );
         }
       };
 
-      // Data channel oluştur
-      final dcInit = RTCDataChannelInit()
-        ..ordered = true
-        ..maxRetransmits = 0;
+      // Kontrol komutları kaybolmasın: güvenilir (reliable) ve sıralı kanal
+      final dcInit = RTCDataChannelInit()..ordered = true;
       final dc = await pc.createDataChannel('kontrol', dcInit);
       _dataChannelDinle(dc);
-
-      final baglanti = _AkrabaBaglantisi(pc: pc)..dataChannel = dc;
-      _baglantiler[eslesmeKodu] = baglanti;
+      b.dataChannel = dc;
 
       final isHd = _kalite == VideoKalitesi.hd;
       final maxBitrateBps = isHd ? 800000 : 300000;
       final maxBitrateKbps = isHd ? 800 : 300;
       final scaleDown = isHd ? 1.5 : 3.0;
 
-      // Orijinal _localStream'in track'lerini bu bağlantıya ekle
       for (final track in _localStream!.getTracks()) {
         if (track.kind == 'video') {
           await pc.addTransceiver(
@@ -348,7 +486,24 @@ class WebRtcService {
         }
       }
 
-      // Offer oluştur
+      final sigRef = _signalingRef(eslesmeKodu);
+
+      // Yerel ICE adayları: offer yazılana kadar bekletilir (set() üzerine yazmasın)
+      pc.onIceCandidate = (candidate) {
+        if (candidate.candidate == null || b.kapandi) return;
+        if (!b.offerYazildi) {
+          b.bekleyenYerelAdaylar.add(candidate);
+          return;
+        }
+        Guvenli.arkaPlanda(
+          'yasli ICE yaz',
+          () => sigRef
+              .child(AppConstants.iceCandidatesKey)
+              .push()
+              .set(_adayMap(candidate, 'yasli')),
+        );
+      };
+
       final offer = await pc.createOffer({
         'offerToReceiveAudio': false,
         'offerToReceiveVideo': false,
@@ -357,9 +512,6 @@ class WebRtcService {
       final offerWithBitrate = RTCSessionDescription(optimizedSdp, offer.type);
       await pc.setLocalDescription(offerWithBitrate);
 
-      final sigRef = _signalingRef(eslesmeKodu);
-
-      // Firebase'e offer + aktif durumu + sessionId yaz
       await sigRef.set({
         AppConstants.sdpOfferKey: {
           'type': offerWithBitrate.type,
@@ -368,69 +520,91 @@ class WebRtcService {
         if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
         'aktif': true,
         'zaman': ServerValue.timestamp,
-      });
+      }).timeout(const Duration(seconds: 15));
 
-      // ICE adaylarını Firebase'e yaz
-      pc.onIceCandidate = (candidate) async {
-        if (candidate.candidate == null) return;
-        await sigRef.child(AppConstants.iceCandidatesKey).push().set({
-          'candidate': candidate.candidate,
-          'sdpMid': candidate.sdpMid,
-          'sdpMLineIndex': candidate.sdpMLineIndex,
-          'kaynak': 'yasli',
-        });
-      };
+      b.offerYazildi = true;
+      for (final c in List.of(b.bekleyenYerelAdaylar)) {
+        Guvenli.arkaPlanda(
+          'yasli ICE yaz (bekleyen)',
+          () => sigRef
+              .child(AppConstants.iceCandidatesKey)
+              .push()
+              .set(_adayMap(c, 'yasli')),
+        );
+      }
+      b.bekleyenYerelAdaylar.clear();
 
       // Akrabanın answer'ını bekle
-      baglanti.answerSub =
+      b.answerSub =
           sigRef.child(AppConstants.sdpAnswerKey).onValue.listen((event) async {
-        final data = event.snapshot.value as Map?;
-        if (data == null) return;
-        if (pc.signalingState !=
-            RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
-          return;
-        }
-        final answer = RTCSessionDescription(
-          data['sdp'] as String,
-          data['type'] as String,
-        );
-        await pc.setRemoteDescription(answer);
-        _setDurum(WebRtcDurum.bagli);
-        debugPrint('✅ WebRTC P2P bağlantısı kuruldu: $eslesmeKodu');
-      });
-
-      // Akrabanın ICE adaylarını dinle
-      baglanti.iceSub =
-          sigRef.child(AppConstants.iceCandidatesKey).onChildAdded.listen(
-              (event) async {
         try {
-          final data = event.snapshot.value as Map?;
-          if (data == null) return;
-          if ((data['kaynak'] as String?) == 'yasli') return;
-          await pc.addCandidate(RTCIceCandidate(
-            data['candidate'] as String,
-            data['sdpMid'] as String?,
-            data['sdpMLineIndex'] as int?,
-          ));
+          final data = event.snapshot.value;
+          if (data is! Map || !guncelMi()) return;
+          final sdp = data['sdp'];
+          final type = data['type'];
+          if (sdp is! String || type is! String) return;
+          if (pc.signalingState !=
+              RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
+            return;
+          }
+          await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
+          await b.bekleyenUzakAdaylariUygula();
+          debugPrint('✅ WebRTC answer uygulandı: $eslesmeKodu');
         } catch (e) {
-          debugPrint('⚠️ ICE adayı eklenirken hata (yaşlı - $eslesmeKodu): $e');
+          Guvenli.logla('yasli answer', e);
         }
-      });
+      }, onError: (Object e) => Guvenli.logla('answerSub', e));
+
+      // Akrabanın ICE adaylarını dinle (answer'dan önce gelirse kuyruğa alınır)
+      b.iceSub = sigRef
+          .child(AppConstants.iceCandidatesKey)
+          .onChildAdded
+          .listen((event) async {
+        try {
+          final data = event.snapshot.value;
+          if (data is! Map || data['kaynak'] == 'yasli') return;
+          final aday = _adayOku(data);
+          if (aday != null && guncelMi()) await b.uzakAdayEkle(aday);
+        } catch (e) {
+          Guvenli.logla('ICE adayı (yaşlı - $eslesmeKodu)', e);
+        }
+      }, onError: (Object e) => Guvenli.logla('iceSub', e));
 
       debugPrint('📡 Yaşlı offer oluşturuldu ve Firebase\'e yazıldı: $eslesmeKodu');
-    } catch (e) {
-      debugPrint('❌ Akraba bağlantısı oluşturma hatası ($eslesmeKodu): $e');
-      _baglantiler.remove(eslesmeKodu);
+    } catch (e, st) {
+      Guvenli.logla('akraba bağlantısı oluşturma ($eslesmeKodu)', e, st);
+      if (baglanti != null && identical(_baglantiler[eslesmeKodu], baglanti)) {
+        _baglantiler.remove(eslesmeKodu);
+        await baglanti.kapat();
+      }
+    }
+  }
+
+  /// Yaşlı tarafında tek bir bağlantıyı (hâlâ güncelse) kapatır.
+  static Future<void> _yasliBaglantisiniKapat(
+    String kod,
+    _AkrabaBaglantisi b,
+  ) async {
+    if (!identical(_baglantiler[kod], b)) return;
+    _baglantiler.remove(kod);
+    await b.kapat();
+    await Guvenli.dene<void>(
+      'signaling temizle',
+      () => _signalingRef(kod).remove(),
+      varsayilan: null,
+      zamanAsimi: const Duration(seconds: 10),
+    );
+    if (_baglantiler.isEmpty) {
+      _setDurum(WebRtcDurum.baglantisiz);
     }
   }
 
   // ─── YAŞLI: Akraba isteklerini dinle (Zero-Friction Reconnect) ──────────────
 
-  /// Yaşlı cihazı, verilen tüm akraba kodlarını dinler.
-  /// Arka plan koruma servisini ("Yakınım Koruma Aktif") başlatır ve
-  /// yetkili (trusted) bir akrabadan 'baglan' isteği gelince ekran paylaşımını otomatik başlatır.
+  /// Yaşlı cihazı, verilen tüm kodların `istek` düğümünü dinler.
+  /// Yetkili akrabadan taze bir 'baglan' isteği gelince ekran paylaşımını başlatır.
+  /// Aynı anda yalnızca bir istek işlenir; aynı oturum iki kez işlenmez.
   static Future<void> istekleriniDinlemeBaslat(List<String> eslesmeKodlari) async {
-    // Mevcut dinleyicileri iptal et
     for (final sub in _istekSublar) {
       await sub.cancel();
     }
@@ -441,59 +615,145 @@ class WebRtcService {
     // Kalıcı Foreground Koruma Servisini başlat ("Yakınım Koruma Aktif")
     await korumaServisiBaslat();
 
-    // Her kod için ayrı dinleyici
     for (final kod in eslesmeKodlari) {
-      final sub = FirebaseService.database
-          .ref('${AppConstants.kullanicilarPath}/$kod/${AppConstants.istekPath}')
-          .onValue
-          .listen((event) async {
-        final data = event.snapshot.value as Map?;
-        if (data != null && (data['durum'] as String?) == 'baglan') {
-          debugPrint('📩 Akraba bağlantı isteği alındı: $kod');
-
-          // Güvenlik: İsteğin eşleşmiş (trusted) bir yakından geldiğini doğrula
-          final yetkili = await FirebaseService.baglantiIstegiYetkiliMi(
-            eslesmeKodu: kod,
-            istekData: data,
-          );
-          if (!yetkili) {
-            debugPrint('⛔ Yetkisiz bağlantı isteği reddedildi: $kod');
-            return;
+      final sub = _istekRef(kod).onValue.listen(
+        (event) {
+          final data = event.snapshot.value;
+          if (data is Map && data['durum'] == 'baglan') {
+            Guvenli.arkaPlanda(
+              'istek işle',
+              () => _istekIsle(kod, data, eslesmeKodlari),
+            );
           }
-
-          // İstek içinde görüntü kalitesi tercihi varsa uygula
-          final kalitePref = data['kalite']?.toString();
-          if (kalitePref == 'hd') {
-            _kalite = VideoKalitesi.hd;
-          } else if (kalitePref == 'akici') {
-            _kalite = VideoKalitesi.akici;
-          }
-          final sessionId = data['sessionId']?.toString();
-
-          // Eski bağlantıyı temizleyip yeni offer oluşturabilmesi için varsa sıfırla
-          final mevcut = _baglantiler.remove(kod);
-          await mevcut?.kapat();
-
-          await ekranPaylasimBaslatCoklu(
-            eslesmeKodlari: eslesmeKodlari,
-            hedefKod: kod,
-            sessionId: sessionId,
-          );
-          // İsteği temizle (tekrar tetiklenmesin)
-          await FirebaseService.database
-              .ref('${AppConstants.kullanicilarPath}/$kod/${AppConstants.istekPath}')
-              .remove();
-        }
-      });
+        },
+        onError: (Object e) => Guvenli.logla('istek dinleyici ($kod)', e),
+      );
       _istekSublar.add(sub);
     }
+  }
+
+  static Future<void> _istekIsle(
+    String kod,
+    Map data,
+    List<String> kodlar,
+  ) async {
+    final sessionId = data['sessionId']?.toString();
+    if (sessionId != null && sessionId == _sonIslenenSessionId) return;
+
+    if (_istekIsleniyor) {
+      // İşlem sürerken gelen en son isteği sakla; bitince işlenir
+      _bekleyenIstek = (kod: kod, data: data, kodlar: kodlar);
+      return;
+    }
+    _istekIsleniyor = true;
+    try {
+      debugPrint('📩 Akraba bağlantı isteği alındı: $kod ($sessionId)');
+
+      // Bayat istek (ör. saatler önce yazılmış) yok sayılır
+      final zaman = data['zaman'];
+      if (zaman is num) {
+        final fark = await FirebaseService.sunucuSaatFarki();
+        final simdi = DateTime.now().millisecondsSinceEpoch + fark;
+        if (simdi - zaman.toInt() > _istekGecerlilikMs) {
+          debugPrint('⌛ Bayat bağlantı isteği yok sayıldı: $kod');
+          await _istegiTemizle(kod, sessionId);
+          return;
+        }
+      }
+
+      final yetkili = await FirebaseService.baglantiIstegiYetkiliMi(
+        eslesmeKodu: kod,
+        istekData: data,
+      );
+      if (!yetkili) {
+        debugPrint('⛔ Yetkisiz bağlantı isteği reddedildi: $kod');
+        return;
+      }
+
+      _sonIslenenSessionId = sessionId;
+
+      final kalitePref = data['kalite']?.toString();
+      if (kalitePref == 'hd') {
+        _kalite = VideoKalitesi.hd;
+      } else if (kalitePref == 'akici') {
+        _kalite = VideoKalitesi.akici;
+      }
+
+      // İsteği hemen tüket (yalnızca bu oturuma aitse); tekrar tetiklenmesin
+      await _istegiTemizle(kod, sessionId);
+
+      await ekranPaylasimBaslatCoklu(
+        eslesmeKodlari: kodlar,
+        hedefKod: kod,
+        sessionId: sessionId,
+      );
+    } finally {
+      _istekIsleniyor = false;
+      final bekleyen = _bekleyenIstek;
+      _bekleyenIstek = null;
+      if (bekleyen != null) {
+        Guvenli.arkaPlanda(
+          'bekleyen istek',
+          () => _istekIsle(bekleyen.kod, bekleyen.data, bekleyen.kodlar),
+        );
+      }
+    }
+  }
+
+  /// `istek` düğümünü yalnızca hâlâ aynı oturuma aitse siler (yeni isteği ezmez).
+  static Future<void> _istegiTemizle(String kod, String? sessionId) async {
+    await Guvenli.dene<void>(
+      'istegiTemizle',
+      () async {
+        await _istekRef(kod).runTransaction((mevcut) {
+          if (mevcut is Map &&
+              sessionId != null &&
+              mevcut['sessionId']?.toString() != sessionId) {
+            return Transaction.abort();
+          }
+          return Transaction.success(null);
+        });
+      },
+      varsayilan: null,
+      zamanAsimi: const Duration(seconds: 10),
+    );
+  }
+
+  /// Yaşlı "Paylaşımı Durdur" dediğinde: bağlantılar kapanır, ekran yakalama
+  /// durur ve akrabanın otomatik yeniden bağlanması engellenir. Gelen yeni bir
+  /// akraba isteği (akraba bilinçli olarak tekrar bağlanırsa) yine kabul edilir.
+  static Future<void> paylasimiDurdur() async {
+    final kodlar = _baglantiler.keys.where((k) => k != _akrabaAnahtar).toList();
+    for (final b in _baglantiler.values) {
+      await b.kapat();
+    }
+    _baglantiler.clear();
+    for (final kod in kodlar) {
+      await Guvenli.dene<void>(
+        'kapatildi işareti',
+        () => _signalingRef(kod).set({
+          'kapatildi': true,
+          'zaman': ServerValue.timestamp,
+        }),
+        varsayilan: null,
+        zamanAsimi: const Duration(seconds: 10),
+      );
+    }
+    try {
+      await _localStream?.dispose();
+    } catch (_) {}
+    _localStream = null;
+    _aktifStreamKalitesi = null;
+    _setDurum(WebRtcDurum.baglantisiz);
+    // Yakalama servisini koruma moduna geri al (dinleme devam eder)
+    await korumaServisiBaslat();
   }
 
   // ─── AKRABA: İzleyici olarak bağlan ─────────────────────────────────────────
 
   /// Akraba cihazdan çağrılır.
   /// Firebase'den (varsa [sessionId] ile eşleşen) SDP offer okur, answer yazar, P2P bağlantı kurar.
-  /// Ağ dalgalanmalarında ICE Restart + otomatik yeniden bağlanma (auto-recovery) uygular.
+  /// Ağ dalgalanmalarında ICE Restart + otomatik yeniden bağlanma uygular.
   static Future<bool> izleyiciOlarakBaglan({
     required String eslesmeKodu,
     String? sessionId,
@@ -508,11 +768,16 @@ class WebRtcService {
       _setDurum(WebRtcDurum.baglaniyor);
       await _akrabaTemizle();
 
-      final pc = await _peerConnectionOlustur();
+      final pc = await _peerConnectionOlustur(eslesmeKodu);
+      final baglanti = _AkrabaBaglantisi(pc: pc);
+      _baglantiler[_akrabaAnahtar] = baglanti;
 
-      // İstemci tarafı bağlantı sağlığı ve otomatik kurtarma (ICE Restart + Reconnect)
+      bool guncelMi() =>
+          identical(_baglantiler[_akrabaAnahtar], baglanti) && !baglanti.kapandi;
+
       pc.onConnectionState = (state) {
         debugPrint('🔗 RTCConnectionState (akraba - $eslesmeKodu): $state');
+        if (!guncelMi()) return;
         if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
           _reconnectGraceTimer?.cancel();
           _autoReconnectDeneme = 0;
@@ -521,54 +786,45 @@ class WebRtcService {
             RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
           if (!_izleyiciOturumuAktif) return;
           _setDurum(WebRtcDurum.baglaniyor);
-          try {
-            pc.restartIce();
-          } catch (_) {}
+          Guvenli.arkaPlanda('restartIce', () => pc.restartIce());
           _reconnectGraceTimer?.cancel();
-          _reconnectGraceTimer = Timer(const Duration(seconds: 4), () {
-            if (!_izleyiciOturumuAktif) return;
-            final guncel = _baglantiler['_akraba_yerel']?.pc.connectionState;
+          _reconnectGraceTimer = Timer(const Duration(seconds: 6), () {
+            if (!_izleyiciOturumuAktif || !guncelMi()) return;
+            final guncel = pc.connectionState;
             if (guncel ==
                     RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
                 guncel == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-              _otomatikYenidenBaglan(eslesmeKodu);
+              Guvenli.arkaPlanda(
+                  'otomatikYenidenBaglan', () => _otomatikYenidenBaglan(eslesmeKodu));
             }
           });
         } else if (state ==
             RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
           if (!_izleyiciOturumuAktif) return;
-          _otomatikYenidenBaglan(eslesmeKodu);
+          Guvenli.arkaPlanda(
+              'otomatikYenidenBaglan', () => _otomatikYenidenBaglan(eslesmeKodu));
         }
       };
 
       // Uzak stream gelince yayınla
       pc.onTrack = (event) {
-        debugPrint('🎬 onTrack tetiklendi. Streams count: ${event.streams.length}, Track: ${event.track.kind}');
+        if (!guncelMi()) return;
+        debugPrint('🎬 onTrack: streams=${event.streams.length}, track=${event.track.kind}');
         if (event.streams.isNotEmpty) {
           _uzakStream = event.streams.first;
-        }
-
-        // WebRTC web uyumluluğu için track'i sarmalayalım
-        if (_uzakStream == null) {
+          _uzakStreamController.add(_uzakStream);
+          _setDurum(WebRtcDurum.bagli);
+        } else {
+          // Web uyumluluğu: stream'siz gelen track'i sarmala
           createLocalMediaStream('remote_stream').then((local) {
             local.addTrack(event.track);
             _uzakStream = local;
             _uzakStreamController.add(_uzakStream);
             _setDurum(WebRtcDurum.bagli);
-            debugPrint('✅ Uzak video stream oluşturuldu ve atandı');
-          });
-        } else {
-          _uzakStreamController.add(_uzakStream);
-          _setDurum(WebRtcDurum.bagli);
-          debugPrint('✅ Uzak video stream alındı');
+          }).catchError((Object e) => Guvenli.logla('createLocalMediaStream', e));
         }
       };
 
-      // Tek akraba bağlantısı olarak sakla
-      final baglanti = _AkrabaBaglantisi(pc: pc);
-      _baglantiler['_akraba_yerel'] = baglanti;
-
-      // Data channel'dan gelen kontrol komutlarını dinle
       pc.onDataChannel = (channel) {
         baglanti.dataChannel = channel;
         _dataChannelDinle(channel);
@@ -576,72 +832,100 @@ class WebRtcService {
 
       final sigRef = _signalingRef(eslesmeKodu);
 
-      // Yaşlının geçerli offer'ını oku (sessionId eşleşiyorsa hemen bağlan, yoksa bekle)
-      final sigSnapshot = await sigRef.get();
-      final sigData = sigSnapshot.value as Map?;
-
-      if (!offerGecerliMi(sigData, beklenenSessionId: sessionId)) {
-        // Geçerli offer yok: yaşlıdan taze offer gelmesini bekle
-        debugPrint('⏳ Yaşlının güncel offer\'ı bekleniyor (sessionId: $sessionId)...');
-        final completer = Completer<bool>();
-        await _offerBeklemeSub?.cancel();
-        _offerBeklemeSub = sigRef.onValue.listen((event) async {
-          final rootData = event.snapshot.value as Map?;
-          if (offerGecerliMi(rootData, beklenenSessionId: sessionId) &&
-              !completer.isCompleted) {
-            await _offerBeklemeSub?.cancel();
-            final offerMap = rootData![AppConstants.sdpOfferKey] as Map;
-            final sonuc = await _akrabaOfferIsle(
-                pc, baglanti, sigRef, offerMap, eslesmeKodu);
-            if (!completer.isCompleted) completer.complete(sonuc);
-          }
-        });
-        return await completer.future.timeout(
-          const Duration(seconds: 30),
-          onTimeout: () {
-            debugPrint('⏱️ Offer bekleme zaman aşımı (30s)');
-            _setDurum(WebRtcDurum.baglantisiz);
-            return false;
-          },
+      // Yerel ICE adaylarını hemen yaz (handler setLocalDescription'dan önce kurulmalı)
+      pc.onIceCandidate = (candidate) {
+        if (candidate.candidate == null || !guncelMi()) return;
+        Guvenli.arkaPlanda(
+          'akraba ICE yaz',
+          () => sigRef
+              .child(AppConstants.iceCandidatesKey)
+              .push()
+              .set(_adayMap(candidate, 'akraba')),
         );
-      }
+      };
 
-      // Geçerli offer var: hemen işle
-      final offerData = sigData![AppConstants.sdpOfferKey] as Map;
-      return await _akrabaOfferIsle(pc, baglanti, sigRef, offerData, eslesmeKodu);
-    } catch (e) {
-      debugPrint('❌ WebRTC izleyici bağlantı hatası: $e');
+      // Yaşlı "paylaşımı durdur" derse otomatik yeniden bağlanmayı bırak
+      baglanti.kapatildiSub = sigRef.child('kapatildi').onValue.listen((e) {
+        if (e.snapshot.value == true && guncelMi()) {
+          debugPrint('🛑 Yaşlı paylaşımı durdurdu');
+          _izleyiciOturumuAktif = false;
+          _reconnectGraceTimer?.cancel();
+          _setDurum(WebRtcDurum.baglantisiz);
+        }
+      }, onError: (Object e) => Guvenli.logla('kapatildiSub', e));
+
+      // Yaşlının geçerli offer'ını bekle (sessionId eşleşmeli)
+      final completer = Completer<bool>();
+      await _offerBeklemeSub?.cancel();
+      _offerBeklemeSub = sigRef.onValue.listen((event) {
+        final rootData = event.snapshot.value;
+        if (completer.isCompleted || !guncelMi()) return;
+        if (rootData is Map &&
+            offerGecerliMi(rootData, beklenenSessionId: sessionId)) {
+          _offerBeklemeSub?.cancel();
+          _offerBeklemeSub = null;
+          final offerMap = rootData[AppConstants.sdpOfferKey] as Map;
+          _akrabaOfferIsle(pc, baglanti, sigRef, offerMap).then((sonuc) {
+            if (!completer.isCompleted) completer.complete(sonuc);
+          });
+        }
+      }, onError: (Object e) {
+        Guvenli.logla('offer bekleme', e);
+        if (!completer.isCompleted) completer.complete(false);
+      });
+
+      // Uygulama kapalıyken FCM ile uyanma + ekran izni ~20-40 sn sürebilir
+      final sonuc = await completer.future.timeout(
+        const Duration(seconds: 60),
+        onTimeout: () {
+          debugPrint('⏱️ Offer bekleme zaman aşımı (60s)');
+          return false;
+        },
+      );
+      if (!sonuc && guncelMi() && _durum != WebRtcDurum.bagli) {
+        _setDurum(WebRtcDurum.baglantisiz);
+      }
+      return sonuc;
+    } catch (e, st) {
+      Guvenli.logla('izleyiciOlarakBaglan', e, st);
       _setDurum(WebRtcDurum.hata);
       return false;
     }
   }
 
-  /// Bağlantı koptuğunda akraba tarafında en fazla [_maksAutoReconnectDeneme] kez otomatik kurtarma dener
+  /// Bağlantı koptuğunda akraba tarafında artan beklemeyle otomatik kurtarma dener
   static Future<void> _otomatikYenidenBaglan(String eslesmeKodu) async {
-    if (!_izleyiciOturumuAktif) return;
+    if (!_izleyiciOturumuAktif || _yenidenBaglanmaSuruyor) return;
     if (_autoReconnectDeneme >= _maksAutoReconnectDeneme) {
       debugPrint('⚠️ Otomatik yeniden bağlanma limiti doldu ($eslesmeKodu)');
       _setDurum(WebRtcDurum.baglantisiz);
       return;
     }
+    _yenidenBaglanmaSuruyor = true;
     _autoReconnectDeneme++;
     debugPrint(
-        '🔄 WebRTC otomatik yeniden bağlanma denemesi $_autoReconnectDeneme/$_maksAutoReconnectDeneme...');
+        '🔄 Otomatik yeniden bağlanma $_autoReconnectDeneme/$_maksAutoReconnectDeneme...');
     _setDurum(WebRtcDurum.baglaniyor);
 
     try {
+      await Future.delayed(Duration(seconds: 2 * _autoReconnectDeneme));
+      if (!_izleyiciOturumuAktif) return;
       final yeniSessionId = await FirebaseService.baglantiIstegiGonder(
         eslesmeKodu,
         kalite: _kalite == VideoKalitesi.hd ? 'hd' : 'akici',
       );
+      if (!_izleyiciOturumuAktif) return;
+      _yenidenBaglanmaSuruyor = false;
       await izleyiciOlarakBaglan(
         eslesmeKodu: eslesmeKodu,
         sessionId: yeniSessionId,
         otomatikYenidenDeneme: true,
       );
     } catch (e) {
-      debugPrint('❌ Otomatik yeniden bağlanma hatası: $e');
+      Guvenli.logla('otomatik yeniden bağlanma', e);
       _setDurum(WebRtcDurum.baglantisiz);
+    } finally {
+      _yenidenBaglanmaSuruyor = false;
     }
   }
 
@@ -650,14 +934,30 @@ class WebRtcService {
     _AkrabaBaglantisi baglanti,
     DatabaseReference sigRef,
     Map offerData,
-    String eslesmeKodu,
   ) async {
     try {
-      final offer = RTCSessionDescription(
-        offerData['sdp'] as String,
-        offerData['type'] as String,
-      );
-      await pc.setRemoteDescription(offer);
+      final sdp = offerData['sdp'];
+      final type = offerData['type'];
+      if (sdp is! String || type is! String) return false;
+      await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
+
+      // Yaşlının ICE adaylarını dinle (uzak açıklama artık mevcut)
+      baglanti.uzakAciklamaVar = true;
+      baglanti.iceSub = sigRef
+          .child(AppConstants.iceCandidatesKey)
+          .onChildAdded
+          .listen((event) async {
+        try {
+          final data = event.snapshot.value;
+          if (data is! Map || data['kaynak'] == 'akraba') return;
+          final aday = _adayOku(data);
+          if (aday != null && !baglanti.kapandi) {
+            await baglanti.uzakAdayEkle(aday);
+          }
+        } catch (e) {
+          Guvenli.logla('ICE adayı (akraba tarafı)', e);
+        }
+      }, onError: (Object e) => Guvenli.logla('akraba iceSub', e));
 
       final answer = await pc.createAnswer({
         'offerToReceiveAudio': false,
@@ -672,40 +972,11 @@ class WebRtcService {
       await sigRef.child(AppConstants.sdpAnswerKey).set({
         'type': answerWithBitrate.type,
         'sdp': answerWithBitrate.sdp,
-      });
-
-      // ICE adaylarını Firebase'e yaz
-      pc.onIceCandidate = (candidate) async {
-        if (candidate.candidate == null) return;
-        await sigRef.child(AppConstants.iceCandidatesKey).push().set({
-          'candidate': candidate.candidate,
-          'sdpMid': candidate.sdpMid,
-          'sdpMLineIndex': candidate.sdpMLineIndex,
-          'kaynak': 'akraba',
-        });
-      };
-
-      // Yaşlının ICE adaylarını dinle
-      baglanti.iceSub =
-          sigRef.child(AppConstants.iceCandidatesKey).onChildAdded.listen(
-              (event) async {
-        try {
-          final data = event.snapshot.value as Map?;
-          if (data == null) return;
-          if ((data['kaynak'] as String?) == 'akraba') return;
-          await pc.addCandidate(RTCIceCandidate(
-            data['candidate'] as String,
-            data['sdpMid'] as String?,
-            data['sdpMLineIndex'] as int?,
-          ));
-        } catch (e) {
-          debugPrint('⚠️ ICE adayı eklenirken hata (akraba tarafı): $e');
-        }
-      });
+      }).timeout(const Duration(seconds: 15));
 
       return true;
-    } catch (e) {
-      debugPrint('❌ Akraba offer işleme hatası: $e');
+    } catch (e, st) {
+      Guvenli.logla('akraba offer işleme', e, st);
       _setDurum(WebRtcDurum.hata);
       return false;
     }
@@ -714,21 +985,14 @@ class WebRtcService {
   // ─── Kontrol komutu gönder (Akraba → Yaşlı) ─────────────────────────────────
 
   /// Akraba tarafından çağrılır — dokunma/kaydırma/klavye komutunu data channel ile iletir.
-  static Future<void> kontrolKomutuGonder(
-      Map<String, dynamic> komut) async {
+  static Future<void> kontrolKomutuGonder(Map<String, dynamic> komut) async {
     for (final baglanti in _baglantiler.values) {
       final dc = baglanti.dataChannel;
       if (dc != null && dc.state == RTCDataChannelState.RTCDataChannelOpen) {
-        final json = jsonEncode(komut);
         try {
-          await dc.send(RTCDataChannelMessage(json));
+          await dc.send(RTCDataChannelMessage(jsonEncode(komut)));
         } catch (e) {
-          debugPrint('⚠️ dc.send(RTCDataChannelMessage) hatası, doğrudan String deneniyor: $e');
-          try {
-            await (dc as dynamic).send(json);
-          } catch (e2) {
-            debugPrint('❌ dc.send doğrudan String hatası: $e2');
-          }
+          Guvenli.logla('dc.send', e);
         }
         return;
       }
@@ -874,45 +1138,34 @@ class WebRtcService {
 
   // ─── Yardımcı metotlar ────────────────────────────────────────────────────────
 
-  static Future<RTCPeerConnection> _peerConnectionOlustur() async {
+  static Future<RTCPeerConnection> _peerConnectionOlustur(String kod) async {
     final config = {
-      'iceServers': AppConstants.iceServers,
+      'iceServers': await _iceSunuculari(kod),
       'sdpSemantics': 'unified-plan',
       'bundlePolicy': 'max-bundle',
       'rtcpMuxPolicy': 'require',
     };
-    final pc = await createPeerConnection(config);
-    pc.onConnectionState = (state) {
-      debugPrint('🔗 RTCConnectionState: $state');
-      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
-        _setDurum(WebRtcDurum.bagli);
-      } else if (state ==
-              RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
-          state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-        _setDurum(WebRtcDurum.baglantisiz);
-      }
-    };
-    return pc;
+    return createPeerConnection(config);
   }
 
   static void _dataChannelDinle(RTCDataChannel channel) {
     channel.onMessage = (message) {
       try {
-        final data = jsonDecode(message.text) as Map<String, dynamic>;
+        final data = jsonDecode(message.text);
+        if (data is! Map<String, dynamic>) return;
         final type = data['type']?.toString();
         if (type == 'ping') {
           // Akrabadan gelen ping'e yaşlı cihazı anında pong yanıtı döner
-          final ts = data['ts'];
-          final pongJson = jsonEncode({'type': 'pong', 'ts': ts});
-          try {
-            channel.send(RTCDataChannelMessage(pongJson));
-          } catch (_) {}
+          final pongJson = jsonEncode({'type': 'pong', 'ts': data['ts']});
+          channel
+              .send(RTCDataChannelMessage(pongJson))
+              .catchError((Object e) => Guvenli.logla('pong', e));
           return;
         } else if (type == 'pong') {
-          // Yaşlıdan dönen pong ile RTT gecikmesini hesapla
           final ts = data['ts'];
           if (ts is int) {
-            final rtt = (DateTime.now().millisecondsSinceEpoch - ts).clamp(1, 9999);
+            final rtt =
+                (DateTime.now().millisecondsSinceEpoch - ts).clamp(1, 9999);
             _sonPingMs = rtt;
             _pingMsController.add(rtt);
           }
@@ -924,7 +1177,7 @@ class WebRtcService {
           yerelKomutCalistir(message.text);
         }
       } catch (e) {
-        debugPrint('❌ Data channel mesaj parse hatası: $e');
+        Guvenli.logla('DataChannel mesaj', e);
       }
     };
     channel.onDataChannelState = (state) {
@@ -959,8 +1212,9 @@ class WebRtcService {
 
   // ─── Oturumu Kapat ────────────────────────────────────────────────────────────
 
-  /// Belirli bir akrabanın bağlantısını kapatır.
-  /// [localStreamDaDurdur] true ise ekran paylaşımı da tamamen durdurulur.
+  /// Akraba tarafı: izleme oturumunu kapatır (otomatik yeniden bağlanma durur).
+  /// Yaşlı tarafı: [eslesmeKodu] bağlantısını kapatır; [localStreamDaDurdur]
+  /// true ise ekran yakalama da durdurulur.
   static Future<void> oturumuKapat({
     String? eslesmeKodu,
     bool localStreamDaDurdur = true,
@@ -970,13 +1224,17 @@ class WebRtcService {
     _autoReconnectDeneme = 0;
 
     if (eslesmeKodu != null) {
-      await _signalingRef(eslesmeKodu).remove();
-
+      final yerel = _baglantiler.remove(_akrabaAnahtar);
+      await yerel?.kapat();
       final baglanti = _baglantiler.remove(eslesmeKodu);
       await baglanti?.kapat();
 
-      final yerelBaglanti = _baglantiler.remove('_akraba_yerel');
-      await yerelBaglanti?.kapat();
+      await Guvenli.dene<void>(
+        'signaling temizle',
+        () => _signalingRef(eslesmeKodu).remove(),
+        varsayilan: null,
+        zamanAsimi: const Duration(seconds: 10),
+      );
 
       if (_baglantiler.isEmpty || localStreamDaDurdur) {
         await _temizle();
@@ -989,7 +1247,7 @@ class WebRtcService {
   static Future<void> _akrabaTemizle() async {
     await _offerBeklemeSub?.cancel();
     _offerBeklemeSub = null;
-    final yerel = _baglantiler.remove('_akraba_yerel');
+    final yerel = _baglantiler.remove(_akrabaAnahtar);
     await yerel?.kapat();
     _uzakStream = null;
   }
@@ -1009,7 +1267,7 @@ class WebRtcService {
   }
 
   /// Ekran paylaşımını (ve foreground servisi) tamamen sonlandırır ve kaynakları bırakır.
-  /// Sadece yaşlı uygulamayı kapattığında veya çıkış yaptığında çağrılmalıdır.
+  /// Sadece yaşlı çıkış yaptığında çağrılmalıdır.
   static Future<void> ekranPaylasiminiTamamenDurdur() async {
     _izleyiciOturumuAktif = false;
     _aktifStreamKalitesi = null;
@@ -1019,14 +1277,15 @@ class WebRtcService {
     _istekSublar.clear();
 
     await _temizle();
-    await _localStream?.dispose();
+    try {
+      await _localStream?.dispose();
+    } catch (_) {}
     _localStream = null;
 
     try {
       await _mediaProjectionChannel.invokeMethod('stopScreenCaptureService');
-      debugPrint('✅ Native ScreenCaptureService durduruldu.');
     } catch (e) {
-      debugPrint('⚠️ Native ScreenCaptureService durdurulurken hata: $e');
+      Guvenli.logla('stopScreenCaptureService', e);
     }
   }
 
