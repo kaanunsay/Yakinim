@@ -2,46 +2,57 @@
   "rules": {
     ".read": false,
     ".write": false,
-    "pairings": {
-      "$elderId": {
-        "$relativeId": {
-          ".read": "data.child('elderId').val() === $elderId && data.child('relativeId').val() === $relativeId",
-          ".write": "!data.exists() || (newData.child('trustedToken').isString() && newData.child('trustedToken').val().length >= 16)",
-          ".validate": "newData.hasChildren(['elderId', 'relativeId', 'pairingCode', 'trustedToken'])"
-        }
-      }
-    },
-    "kullanicilar": {
-      "$eslesmeKodu": {
-        "akraba": {
-          ".read": "$eslesmeKodu.length === 6",
-          ".write": "$eslesmeKodu.length === 6"
-        },
-        "yasli": {
-          ".read": "$eslesmeKodu.length === 6",
-          ".write": "$eslesmeKodu.length === 6"
-        },
-        "trusted_pairings": {
-          "$relativeId": {
-            ".read": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() || root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()",
-            ".write": "newData.hasChildren(['elderId', 'relativeId', 'trustedToken'])"
+    "aileler": {
+      "$kod": {
+        ".read": "auth != null && data.child('uyeler').child(auth.uid).exists()",
+
+        "roller": {
+          ".read": "auth != null",
+          "$rol": {
+            ".write": "auth != null && (($rol === 'yasli' || $rol === 'akraba') && ((!data.exists() && newData.val() === auth.uid && newData.parent().parent().child('uyeler').child(auth.uid).val() === $rol) || (data.val() === auth.uid && !newData.exists())))"
           }
         },
+
+        "uyeler": {
+          "$uid": {
+            ".write": "auth != null && auth.uid === $uid && ((!data.exists() && (newData.val() === 'yasli' || newData.val() === 'akraba') && !root.child('aileler').child($kod).child('roller').child(newData.val()).exists() && (!root.child('aileler').child($kod).child('roller').exists() || root.child('aileler').child($kod).child('davet').val() > now - 1800000)) || (data.exists() && !newData.exists()))"
+          }
+        },
+
+        "davet": {
+          ".read": "auth != null",
+          ".write": "auth != null && newData.parent().child('uyeler').child(auth.uid).exists()",
+          ".validate": "newData.val() === now"
+        },
+
+        "yasli": {
+          ".write": "auth != null && (newData.parent().child('uyeler').child(auth.uid).val() === 'yasli' || data.parent().child('uyeler').child(auth.uid).val() === 'yasli')",
+          ".validate": "!newData.exists() || newData.child('id').val() === auth.uid"
+        },
+
+        "akraba": {
+          ".write": "auth != null && (newData.parent().child('uyeler').child(auth.uid).val() === 'akraba' || data.parent().child('uyeler').child(auth.uid).val() === 'akraba')",
+          ".validate": "!newData.exists() || newData.child('id').val() === auth.uid"
+        },
+
         "istek": {
-          ".read": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() && root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()",
-          ".write": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() && root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists() && (!newData.exists() || !root.child('kullanicilar').child($eslesmeKodu).child('trusted_pairings').exists() || root.child('kullanicilar').child($eslesmeKodu).child('trusted_pairings').child(newData.child('relativeId').val()).child('trustedToken').val() === newData.child('trustedToken').val())",
-          ".validate": "!newData.exists() || (newData.hasChildren(['durum', 'relativeId', 'trustedToken']) && newData.child('durum').isString())"
+          ".write": "auth != null && ((!newData.exists() && data.parent().child('uyeler').child(auth.uid).exists()) || (data.parent().child('uyeler').child(auth.uid).val() === 'akraba' && newData.child('relativeId').val() === auth.uid))",
+          ".validate": "!newData.exists() || (newData.hasChildren(['durum', 'sessionId', 'relativeId', 'zaman']) && newData.child('durum').isString())"
         },
+
         "webrtc": {
-          ".read": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() && root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()",
-          ".write": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() && root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()"
+          ".write": "auth != null && data.parent().child('uyeler').child(auth.uid).exists()"
         },
+
         "gecmis": {
-          ".read": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() || root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()",
-          ".write": "root.child('kullanicilar').child($eslesmeKodu).child('yasli').exists() && root.child('kullanicilar').child($eslesmeKodu).child('akraba').exists()",
+          ".write": "auth != null && data.parent().child('uyeler').child(auth.uid).exists()",
           "$logId": {
             ".validate": "newData.hasChildren(['relativeName', 'pairingCode', 'timestamp'])"
           }
+        },
+
+        "$diger": {
+          ".write": false
         }
       }
     }

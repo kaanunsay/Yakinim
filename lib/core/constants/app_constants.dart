@@ -2,16 +2,20 @@ class AppConstants {
   static const String databaseURL =
       'https://yakinim-2d372-default-rtdb.europe-west1.firebasedatabase.app';
 
-  // Firebase veritabanı path'leri — eşleşme kodu ve trusted pairing ile kişiye özel
-  static const String kullanicilarPath = 'kullanicilar';
-  static const String pairingsPath = 'pairings'; // pairings/{elderId}/{relativeId}
-  static const String webrtcPath = 'webrtc'; // kullanicilar/$kod/webrtc (signaling)
-  static const String istekPath = 'istek'; // kullanicilar/$kod/istek (akraba bağlantı isteği)
+  // Firebase veritabanı path'leri — her aile tek bir odada: aileler/{6 haneli kod}
+  static const String kullanicilarPath = 'aileler';
+  static const String webrtcPath = 'webrtc'; // aileler/$kod/webrtc (signaling)
+  static const String istekPath = 'istek'; // aileler/$kod/istek (akraba bağlantı isteği)
+
+  /// Cloud Functions bölgesi (RTDB ile aynı bölge)
+  static const String functionsBolge = 'europe-west1';
+
+  /// Yerel kayıt şeması. Değişirse eski kayıtlar temizlenip yeniden eşleştirme istenir.
+  static const int semaSurumu = 2;
 
   // Genel anahtarlar
   static const String zamanKey = 'zaman';
   static const String fcmTokenKey = 'fcm_token';
-  static const String trustedTokenKey = 'trustedToken';
 
   // WebRTC sinyal anahtarları
   static const String sdpOfferKey = 'offer';
@@ -25,7 +29,7 @@ class AppConstants {
   static const String prefKullaniciRol = 'kullanici_rol';
   static const String prefKullaniciIsim = 'kullanici_isim';
   static const String prefEslesmeKodu = 'eslesme_kodu';
-  static const String prefTrustedToken = 'trusted_token';
+  static const String prefSemaSurumu = 'sema_surumu';
   /// Yaşlı cihazında kendi benzersiz kodu (Yakınların yaşlı kodunu girerek eşleşebilmesi için)
   static const String prefYasliKendiKodu = 'yasli_kendi_kodu';
   /// Yaşlı cihazında tüm akraba kodlarının JSON listesi: '["123456","789012"]'

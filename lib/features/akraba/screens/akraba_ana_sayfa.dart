@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,6 +10,7 @@ import '../../../core/models/kullanici_model.dart';
 import '../../../core/services/firebase_service.dart';
 import '../../../core/services/auth_service.dart';
 import '../../../core/constants/app_constants.dart';
+import '../../../core/utils/guvenli.dart';
 import '../../auth/screens/giris_ekrani.dart';
 
 // ─── Providers ─────────────────────────────────────────────────────────────────
@@ -168,6 +171,7 @@ class AkrabaAnaSayfa extends ConsumerWidget {
   Future<void> _yeniYasliEkleDialog(BuildContext context, WidgetRef ref) async {
     final ctrl = TextEditingController();
     String? hata;
+    bool esleniyor = false; // çift dokunma koruması
 
     await showDialog(
       context: context,
@@ -221,12 +225,15 @@ class AkrabaAnaSayfa extends ConsumerWidget {
                 backgroundColor: const Color(0xFF4A90D9),
               ),
               onPressed: () async {
+                if (esleniyor) return;
                 final girilen = ctrl.text.trim();
                 if (girilen.length != 6) {
                   setStateDialog(() => hata = '6 haneli kod girin');
                   return;
                 }
+                esleniyor = true;
                 final ok = await AuthService.akrabaYasliKoduIleEsles(girilen);
+                esleniyor = false;
                 if (ok) {
                   ref.invalidate(eslesmeKoduProvider);
                   ref.invalidate(akrabaYasliKodlariProvider);
@@ -368,13 +375,35 @@ class _YasliYokEkraniState extends State<_YasliYokEkrani> {
   bool _eslesiyor = false;
   String? _hata;
 
+  Timer? _davetTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    // Yaşlı henüz katılmadı: kod ekranda göründüğü sürece geçerli kalsın.
+    _davetiTazele();
+    _davetTimer = Timer.periodic(
+      const Duration(minutes: 10),
+      (_) => _davetiTazele(),
+    );
+  }
+
+  void _davetiTazele() {
+    Guvenli.arkaPlanda(
+      'akraba davet',
+      () => AuthService.eksikseDavetiTazele(widget.eslesmeKodu),
+    );
+  }
+
   @override
   void dispose() {
+    _davetTimer?.cancel();
     _yasliKodCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _yasliKoduIleBaglan() async {
+    if (_eslesiyor) return;
     final kod = _yasliKodCtrl.text.trim();
     if (kod.length != 6) {
       setState(() => _hata = 'Lütfen 6 haneli yaşlı cihaz kodunu girin.');

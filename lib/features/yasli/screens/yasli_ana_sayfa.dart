@@ -8,6 +8,7 @@ import '../../../core/services/auth_service.dart';
 import '../../../core/services/firebase_service.dart';
 import '../../../core/services/webrtc_service.dart';
 import '../../../core/constants/app_constants.dart';
+import '../../../core/utils/guvenli.dart';
 import '../../auth/screens/giris_ekrani.dart';
 
 // ─── Providers ─────────────────────────────────────────────────────────────────
@@ -62,6 +63,9 @@ final baglantiGecmisiProvider =
   return FirebaseService.baglantiGecmisiAl(kodlar);
 });
 
+/// Sabit aile kullanımında yaşlı cihazı tek akrabayla çalışır; bölüm gizlidir.
+const bool _yeniAkrabaEkleGoster = false;
+
 // ─── Ana Sayfa ─────────────────────────────────────────────────────────────────
 
 class YasliAnaSayfa extends ConsumerStatefulWidget {
@@ -91,8 +95,7 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _tumIzinleriKontrolEt();
-    _akrabaKodlariniYukleVeDinle();
+    Guvenli.arkaPlanda('yasli init', _akrabaKodlariniYukleVeDinle);
     _durumSub = WebRtcService.durumStream.listen((yeniDurum) {
       if (mounted) {
         setState(() => _webrtcDurum = yeniDurum);
@@ -100,7 +103,7 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
     });
     _telemetriTimer = Timer.periodic(
       const Duration(seconds: 45),
-      (_) => _telemetriGonder(),
+      (_) => Guvenli.arkaPlanda('telemetri', _telemetriGonder),
     );
   }
 
@@ -116,8 +119,20 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _tumIzinleriKontrolEt();
+      // Öne gelince: izinleri, Firebase bağlantısını, dinleyicileri ve
+      // ekrandaki bilgileri kullanıcıya hissettirmeden tazele.
+      Guvenli.arkaPlanda('yasli resumed', _oneGelinceToparla);
     }
+  }
+
+  Future<void> _oneGelinceToparla() async {
+    FirebaseService.database.goOnline();
+    await _tumIzinleriKontrolEt();
+    await _akrabaKodlariniYukleVeDinle();
+    if (!mounted) return;
+    ref.invalidate(akrabaIsimleriProvider);
+    ref.invalidate(akrabaHaritasiProvider);
+    ref.invalidate(baglantiGecmisiProvider);
   }
 
   Future<void> _tumIzinleriKontrolEt() async {
@@ -140,6 +155,11 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
     if (mounted) setState(() => _akrabaKodlari = kodlar);
     // Akraba bağlantı isteklerini arka planda pasif dinle + Foreground Servisini başlat
     await WebRtcService.istekleriniDinlemeBaslat(kodlar);
+    // Çevrimiçi durumu Firebase bağlantısı her kurulduğunda otomatik yenilenir
+    FirebaseService.yasliVarlikTakibiBaslat(kodlar);
+    for (final kod in kodlar) {
+      await AuthService.eksikseDavetiTazele(kod);
+    }
     await _tumIzinleriKontrolEt();
     await _telemetriGonder();
   }
@@ -189,53 +209,6 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
     }
 
     setState(() => _yeniAkrabaEkleniyor = false);
-  }
-
-  Future<void> _akrabaYetkisiKaldir(String kod, String isim) async {
-    if (_akrabaKodlari.length <= 1) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('En az bir eşleşme kodu aktif kalmalıdır.'),
-          backgroundColor: Color(0xFFFF6F00),
-        ),
-      );
-      return;
-    }
-
-    final onay = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF16213E),
-        title: const Text('Yetkiyi Kaldır',
-            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-        content: Text(
-          '$isim ($kod) adlı yakının uzaktan erişim yetkisini kaldırmak istiyor musunuz?',
-          style: const TextStyle(color: Color(0xFF8899BB), fontSize: 15),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('İptal',
-                style: TextStyle(color: Color(0xFF888899))),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Kaldır',
-                style: TextStyle(color: Color(0xFFE53935))),
-          ),
-        ],
-      ),
-    );
-
-    if (onay == true) {
-      final silindi = await AuthService.yasliAkrabaSil(kod);
-      if (silindi && mounted) {
-        ref.invalidate(eslesmeKodlariListesiProvider);
-        ref.invalidate(akrabaIsimleriProvider);
-        ref.invalidate(akrabaHaritasiProvider);
-        await _akrabaKodlariniYukleVeDinle();
-      }
-    }
   }
 
   Future<void> _aktifPaylasimiDurdur() async {
@@ -302,6 +275,7 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
 
     if (onay == true) {
       await WebRtcService.ekranPaylasiminiTamamenDurdur();
+      await FirebaseService.yasliVarlikTakibiDurdur();
       await AuthService.cikis();
       if (context.mounted) {
         Navigator.pushAndRemoveUntil(
@@ -373,15 +347,14 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
                     akrabaHaritasi: akrabaHaritasi,
                     cihazKodu: birincilKod,
                     korumaAktif: _korumaServisiAktif,
-                    onAkrabaSil: _akrabaKodlari.length > 1
-                        ? _akrabaYetkisiKaldir
-                        : null,
+                    // Sabit aile kullanımı: tek akraba, yetki kaldırma kapalı
+                    onAkrabaSil: null,
                   ),
 
                   const SizedBox(height: 28),
 
-                  // ── Yeni Akraba Ekle ─────────────────────────────────────
-                  _YeniAkrabaEkleBolumu(
+                  // ── Yeni Akraba Ekle (sabit aile kullanımında gizli) ───────
+                  if (_yeniAkrabaEkleGoster) _YeniAkrabaEkleBolumu(
                     controller: _yeniKodController,
                     ekleniyor: _yeniAkrabaEkleniyor,
                     hata: _yeniAkrabaHata,

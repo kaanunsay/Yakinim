@@ -54,54 +54,6 @@ class KullaniciModel {
   }
 }
 
-/// Eşleşmiş Yaşlı/Yakın güven ilişkisi modeli (`pairings/{elderId}/{relativeId}`)
-class TrustedPairingModel {
-  final String elderId;
-  final String elderName;
-  final String relativeId;
-  final String relativeName;
-  final String pairingCode;
-  final String trustedToken;
-  final int createdAt;
-
-  TrustedPairingModel({
-    required this.elderId,
-    required this.elderName,
-    required this.relativeId,
-    required this.relativeName,
-    required this.pairingCode,
-    required this.trustedToken,
-    required this.createdAt,
-  });
-
-  Map<String, dynamic> toMap() {
-    return {
-      'elderId': elderId,
-      'elderName': elderName,
-      'relativeId': relativeId,
-      'relativeName': relativeName,
-      'pairingCode': pairingCode,
-      'trustedToken': trustedToken,
-      'createdAt': createdAt,
-      'status': 'trusted',
-    };
-  }
-
-  factory TrustedPairingModel.fromMap(Map<dynamic, dynamic> map) {
-    return TrustedPairingModel(
-      elderId: map['elderId']?.toString() ?? '',
-      elderName: map['elderName']?.toString() ?? 'Yaşlı Yakınınız',
-      relativeId: map['relativeId']?.toString() ?? '',
-      relativeName: map['relativeName']?.toString() ?? 'Yakınınız',
-      pairingCode: map['pairingCode']?.toString() ?? '',
-      trustedToken: map['trustedToken']?.toString() ?? '',
-      createdAt: (map['createdAt'] is int)
-          ? map['createdAt'] as int
-          : DateTime.now().millisecondsSinceEpoch,
-    );
-  }
-}
-
 /// Uzaktan destek bağlantı geçmişi (Audit Log) modeli
 class BaglantiGecmisiModel {
   final String relativeName;

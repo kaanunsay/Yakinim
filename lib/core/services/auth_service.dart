@@ -1,17 +1,39 @@
 import 'dart:convert';
 import 'dart:math';
-import 'package:firebase_core/firebase_core.dart';
+
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../models/kullanici_model.dart';
-import '../constants/app_constants.dart';
 
+import '../constants/app_constants.dart';
+import '../models/kullanici_model.dart';
+import '../utils/guvenli.dart';
+import 'firebase_service.dart';
+
+/// Eşleştirme sırasında kullanıcıya gösterilebilecek hata.
+class EslesmeHatasi implements Exception {
+  final String mesaj;
+  const EslesmeHatasi(this.mesaj);
+  @override
+  String toString() => mesaj;
+}
+
+/// Sabit aile kullanımı için kimlik ve eşleştirme servisi.
+///
+/// Veri modeli (`aileler/{kod}`):
+/// - `uyeler/{uid}`  : 'yasli' | 'akraba'  — odaya erişim yetkisi (rules bunu kontrol eder)
+/// - `roller/{rol}`  : uid                  — her rolden yalnızca 1 kişi
+/// - `davet`         : zaman damgası        — odaya katılım sadece son 30 dk içinde açık
+/// - `yasli`, `akraba`: profil bilgileri
+/// - `istek`, `webrtc`, `gecmis`: oturum verileri
+///
+/// Her cihaz Firebase Anonymous Auth ile kalıcı bir `uid` alır. Oda dolduktan
+/// sonra kodu bilen başka biri odaya giremez.
 class AuthService {
-  static DatabaseReference get _ref => FirebaseDatabase.instanceFor(
-        app: Firebase.app(),
-        databaseURL: AppConstants.databaseURL,
-      ).ref();
+  static const _islemZamanAsimi = Duration(seconds: 15);
+
+  static DatabaseReference get _ref => FirebaseService.database.ref();
 
   /// 6 haneli rastgele sayısal kod üret
   static String kodUret() {
@@ -19,388 +41,243 @@ class AuthService {
     return (100000 + random.nextInt(900000)).toString();
   }
 
-  /// Kalıcı güven ilişkisi (trusted token) için kriptografik token üretir
+  /// Rastgele 32 karakterlik token (oturum kimlikleri vb. için)
   static String trustedTokenUret() {
     final random = Random.secure();
-    const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+    const chars =
+        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
     return List.generate(32, (_) => chars[random.nextInt(chars.length)]).join();
   }
 
-  /// Akraba kaydı oluşturup Firebase'e yazar ve cihaza saklar.
-  /// İsteğe bağlı olarak yaşlının ürettiği kodu girerek anında eşleşebilir.
-  static Future<String> akrabaKayit(String isim, {String? yasliKodu}) async {
-    final kod = (yasliKodu != null && yasliKodu.trim().length == 6)
-        ? yasliKodu.trim()
-        : kodUret();
-    final id = 'akraba_${DateTime.now().millisecondsSinceEpoch}';
-    final trustedToken = trustedTokenUret();
+  // ─── Firebase Anonymous Auth ────────────────────────────────────────────────
 
-    final kullanici = KullaniciModel(
-      id: id,
-      isim: isim,
-      rol: 'akraba',
-      eslesmeKodu: kod,
-      trustedToken: trustedToken,
-    );
-
-    try {
-      debugPrint('✍️ Firebase yazılıyor: ${AppConstants.kullanicilarPath}/$kod/akraba');
-      await _ref
-          .child('${AppConstants.kullanicilarPath}/$kod/akraba')
-          .set(kullanici.toMap());
-
-      // Eğer yaşlı bu kod altında zaten kayıtlıysa, pairings/{elderId}/{relativeId} oluştur
-      final yasliSnap = await _ref
-          .child('${AppConstants.kullanicilarPath}/$kod/yasli')
-          .get();
-      if (yasliSnap.exists && yasliSnap.value is Map) {
-        final yasliMap = Map<String, dynamic>.from(yasliSnap.value as Map);
-        final elderId = yasliMap['id']?.toString() ?? 'yasli_$kod';
-        final elderName = yasliMap['isim']?.toString() ?? 'Yaşlı';
-        await _trustedPairingKaydet(
-          elderId: elderId,
-          elderName: elderName,
-          relativeId: id,
-          relativeName: isim,
-          pairingCode: kod,
-          trustedToken: trustedToken,
-        );
-      }
-
-      debugPrint('✅ Firebase yazma başarılı');
-    } catch (e) {
-      debugPrint('❌ Firebase yazma hatası (akrabaKayit): $e');
-      rethrow;
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(AppConstants.prefKullaniciId, id);
-    await prefs.setString(AppConstants.prefKullaniciRol, 'akraba');
-    await prefs.setString(AppConstants.prefKullaniciIsim, isim);
-    await prefs.setString(AppConstants.prefEslesmeKodu, kod);
-    await prefs.setString(AppConstants.prefTrustedToken, trustedToken);
-    await prefs.setString(
-      AppConstants.prefEslesmeKodlari,
-      jsonEncode([kod]),
-    );
-
-    return kod;
+  /// Cihazın kalıcı anonim oturumunu döner; yoksa oluşturur.
+  static Future<String> oturumAc() async {
+    final auth = FirebaseAuth.instance;
+    final mevcut = auth.currentUser;
+    if (mevcut != null) return mevcut.uid;
+    final sonuc =
+        await auth.signInAnonymously().timeout(_islemZamanAsimi);
+    final uid = sonuc.user?.uid;
+    if (uid == null) throw const EslesmeHatasi('Oturum açılamadı.');
+    return uid;
   }
 
-  /// Yaşlı kaydı:
-  /// - Eğer akrabaKodu verilmişse akrabanın verdiği kodu doğrular ve eşleşir.
-  /// - Ayrıca yaşlı cihazı için benzersiz bir yaşlı eşleştirme kodu üretir ve
-  ///   `pairings/{elderId}/{relativeId}` altında kalıcı güven ilişkisi (trustedToken) oluşturur.
-  static Future<bool> yasliKayit(String isim, String akrabaKodu) async {
-    final girilenKod = akrabaKodu.trim();
-    final id = 'yasli_${DateTime.now().millisecondsSinceEpoch}';
-    final trustedToken = trustedTokenUret();
-
+  /// Web'de oturum IndexedDB'den asenkron yüklenir; ilk durumu bekler.
+  static Future<User?> _kayitliOturum() async {
+    final auth = FirebaseAuth.instance;
+    if (auth.currentUser != null) return auth.currentUser;
     try {
-      String aktifKod = girilenKod;
-      Map<String, dynamic>? akrabaMap;
-
-      if (girilenKod.isNotEmpty) {
-        final aranacakYol = '${AppConstants.kullanicilarPath}/$girilenKod/akraba';
-        debugPrint('🔍 Aranan Firebase yolu: $aranacakYol');
-        final kontrol = await _ref.child(aranacakYol).get();
-        if (!kontrol.exists) return false;
-        if (kontrol.value is Map) {
-          akrabaMap = Map<String, dynamic>.from(kontrol.value as Map);
-        }
-      } else {
-        aktifKod = kodUret();
-      }
-
-      final kullanici = KullaniciModel(
-        id: id,
-        isim: isim,
-        rol: 'yasli',
-        eslesmeKodu: aktifKod,
-        trustedToken: trustedToken,
-      );
-
-      await _ref
-          .child('${AppConstants.kullanicilarPath}/$aktifKod/yasli')
-          .set(kullanici.toMap());
-
-      if (akrabaMap != null) {
-        final relativeId = akrabaMap['id']?.toString() ?? 'akraba_$aktifKod';
-        final relativeName = akrabaMap['isim']?.toString() ?? 'Yakınınız';
-        final relativeToken =
-            akrabaMap['trustedToken']?.toString() ?? trustedToken;
-
-        await _trustedPairingKaydet(
-          elderId: id,
-          elderName: isim,
-          relativeId: relativeId,
-          relativeName: relativeName,
-          pairingCode: aktifKod,
-          trustedToken: relativeToken,
-        );
-      }
-
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(AppConstants.prefKullaniciId, id);
-      await prefs.setString(AppConstants.prefKullaniciRol, 'yasli');
-      await prefs.setString(AppConstants.prefKullaniciIsim, isim);
-      await prefs.setString(AppConstants.prefEslesmeKodu, aktifKod);
-      await prefs.setString(AppConstants.prefYasliKendiKodu, aktifKod);
-      await prefs.setString(AppConstants.prefTrustedToken, trustedToken);
-      await prefs.setString(
-        AppConstants.prefEslesmeKodlari,
-        jsonEncode([aktifKod]),
-      );
-
-      return true;
-    } catch (e) {
-      debugPrint('❌ Firebase okuma/yazma hatası: $e');
-      return false;
+      return await auth
+          .authStateChanges()
+          .first
+          .timeout(const Duration(seconds: 8));
+    } catch (_) {
+      return auth.currentUser;
     }
   }
 
-  /// Yaşlı cihazında kendi benzersiz davet kodunu üretir ve beklemeye alır
-  /// (PRD 2.1: Yaşlı cihazında üretilen benzersiz eşleştirme kodu ile Yakın cihazı eşleşir)
-  static Future<String> yasliKendiKoduIleKayit(String isim) async {
-    final kod = kodUret();
-    final id = 'yasli_${DateTime.now().millisecondsSinceEpoch}';
-    final trustedToken = trustedTokenUret();
+  // ─── Oda (aile) işlemleri ───────────────────────────────────────────────────
 
-    final kullanici = KullaniciModel(
-      id: id,
-      isim: isim,
-      rol: 'yasli',
-      eslesmeKodu: kod,
-      trustedToken: trustedToken,
-    );
+  static DatabaseReference _odaRef(String kod) =>
+      _ref.child('${AppConstants.kullanicilarPath}/$kod');
 
-    await _ref
-        .child('${AppConstants.kullanicilarPath}/$kod/yasli')
-        .set(kullanici.toMap());
-
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(AppConstants.prefKullaniciId, id);
-    await prefs.setString(AppConstants.prefKullaniciRol, 'yasli');
-    await prefs.setString(AppConstants.prefKullaniciIsim, isim);
-    await prefs.setString(AppConstants.prefEslesmeKodu, kod);
-    await prefs.setString(AppConstants.prefYasliKendiKodu, kod);
-    await prefs.setString(AppConstants.prefTrustedToken, trustedToken);
-    await prefs.setString(
-      AppConstants.prefEslesmeKodlari,
-      jsonEncode([kod]),
-    );
-
-    return kod;
+  /// Odadaki rol → uid eşlemesini okur (oda yoksa boş map).
+  static Future<Map<String, String>> _rolleriOku(String kod) async {
+    final snap =
+        await _odaRef(kod).child('roller').get().timeout(_islemZamanAsimi);
+    if (!snap.exists || snap.value is! Map) return {};
+    return (snap.value as Map)
+        .map((k, v) => MapEntry(k.toString(), v.toString()));
   }
 
-  /// `pairings/{elderId}/{relativeId}` altında kalıcı güven ilişkisi (trusted token) oluşturur
-  static Future<void> _trustedPairingKaydet({
-    required String elderId,
-    required String elderName,
-    required String relativeId,
-    required String relativeName,
-    required String pairingCode,
-    required String trustedToken,
+  /// Yeni oda oluşturur ve [rol] olarak ilk üye olur. Oluşan kodu döner.
+  static Future<String> _odaOlustur({
+    required String uid,
+    required String rol,
+    required String isim,
   }) async {
-    final pairing = TrustedPairingModel(
-      elderId: elderId,
-      elderName: elderName,
-      relativeId: relativeId,
-      relativeName: relativeName,
-      pairingCode: pairingCode,
-      trustedToken: trustedToken,
-      createdAt: DateTime.now().millisecondsSinceEpoch,
-    );
-
-    await _ref
-        .child('${AppConstants.pairingsPath}/$elderId/$relativeId')
-        .set(pairing.toMap());
-
-    // Ayrıca kod bazlı hızlı doğrulama için kullanicilar/$pairingCode/trusted_pairings altına da yaz
-    await _ref
-        .child('${AppConstants.kullanicilarPath}/$pairingCode/trusted_pairings/$relativeId')
-        .set(pairing.toMap());
+    for (var deneme = 0; deneme < 5; deneme++) {
+      final kod = kodUret();
+      final roller = await _rolleriOku(kod);
+      if (roller.isNotEmpty) continue; // kod çakışması, yenisini dene
+      try {
+        await _odayaYaz(kod: kod, uid: uid, rol: rol, isim: isim);
+        return kod;
+      } catch (e) {
+        Guvenli.logla('odaOlustur($kod)', e);
+      }
+    }
+    throw const EslesmeHatasi('Kod oluşturulamadı, tekrar deneyin.');
   }
 
-  /// Yaşlı ekranından yeni akraba kodu ekle.
-  /// Firebase'de o kodun altında akraba kaydı var mı kontrol eder,
-  /// varsa yaşlı bilgisini ve `pairings/{elderId}/{relativeId}` kaydını yazar.
-  static Future<bool> yasliYeniAkrabaEkle(String akrabaKodu) async {
-    final aranacakYol = '${AppConstants.kullanicilarPath}/$akrabaKodu/akraba';
-    debugPrint('🔍 Yeni akraba kodu aranıyor: $aranacakYol');
-
+  /// Var olan odaya [rol] olarak katılır.
+  static Future<void> _odayaKatil({
+    required String kod,
+    required String uid,
+    required String rol,
+    required String isim,
+  }) async {
+    final roller = await _rolleriOku(kod);
+    if (roller.isEmpty) {
+      throw const EslesmeHatasi('Kod bulunamadı. Lütfen kontrol edin.');
+    }
+    if (roller[rol] == uid) return; // zaten üye
+    if (roller.containsKey(rol)) {
+      throw const EslesmeHatasi('Bu kod zaten başka bir cihazla eşleşmiş.');
+    }
     try {
-      final kontrol = await _ref.child(aranacakYol).get();
-      if (!kontrol.exists) {
-        debugPrint('❌ Bu kod ile kayıtlı akraba bulunamadı');
-        return false;
+      await _odayaYaz(kod: kod, uid: uid, rol: rol, isim: isim);
+    } catch (e) {
+      Guvenli.logla('odayaKatil($kod)', e);
+      throw const EslesmeHatasi(
+          'Kodun süresi dolmuş olabilir. Karşı taraf uygulamayı açıp kodu yenilesin.');
+    }
+  }
+
+  /// Üyelik + rol + profil tek atomik yazma ile kaydedilir (rules bunu doğrular).
+  static Future<void> _odayaYaz({
+    required String kod,
+    required String uid,
+    required String rol,
+    required String isim,
+  }) async {
+    final profil = KullaniciModel(
+      id: uid,
+      isim: isim,
+      rol: rol,
+      eslesmeKodu: kod,
+    ).toMap();
+    await _odaRef(kod).update({
+      'uyeler/$uid': rol,
+      'roller/$rol': uid,
+      rol: profil,
+      'davet': ServerValue.timestamp,
+    }).timeout(_islemZamanAsimi);
+  }
+
+  /// Karşı taraf henüz katılmamışsa katılım penceresini (30 dk) tazeler.
+  /// Eşleşme kodu ekranda gösterildiği sürece kod geçerli kalır.
+  static Future<void> davetiTazele(String kod) async {
+    if (kod.isEmpty) return;
+    await Guvenli.dene<void>(
+      'davetiTazele',
+      () => _odaRef(kod).child('davet').set(ServerValue.timestamp),
+      varsayilan: null,
+      zamanAsimi: _islemZamanAsimi,
+    );
+  }
+
+  /// Odada iki rol de dolu değilse daveti tazeler (eşleşme bekleniyor demektir).
+  static Future<void> eksikseDavetiTazele(String kod) async {
+    if (kod.isEmpty) return;
+    final roller = await Guvenli.dene<Map<String, String>>(
+      'eksikseDavetiTazele',
+      () => _rolleriOku(kod),
+      varsayilan: const {'yasli': '', 'akraba': ''},
+    );
+    if (roller.length < 2) await davetiTazele(kod);
+  }
+
+  // ─── Yerel oturum kaydı ─────────────────────────────────────────────────────
+
+  static Future<void> _yerelKaydet({
+    required String uid,
+    required String rol,
+    required String isim,
+    required String kod,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final mevcut = rol == 'akraba' ? _eslesmeKodlariListesiPrefs(prefs) : <String>[];
+    if (!mevcut.contains(kod)) mevcut.add(kod);
+    await prefs.setInt(AppConstants.prefSemaSurumu, AppConstants.semaSurumu);
+    await prefs.setString(AppConstants.prefKullaniciId, uid);
+    await prefs.setString(AppConstants.prefKullaniciRol, rol);
+    await prefs.setString(AppConstants.prefKullaniciIsim, isim);
+    await prefs.setString(AppConstants.prefEslesmeKodu, kod);
+    if (rol == 'yasli') {
+      await prefs.setString(AppConstants.prefYasliKendiKodu, kod);
+    }
+    await prefs.setString(AppConstants.prefEslesmeKodlari, jsonEncode(mevcut));
+  }
+
+  // ─── Kayıt akışları (giriş ekranı) ──────────────────────────────────────────
+
+  /// Akraba kaydı. [yasliKodu] verilirse yaşlının odasına katılır,
+  /// verilmezse yeni oda oluşturup kodunu döner.
+  static Future<String> akrabaKayit(String isim, {String? yasliKodu}) async {
+    final uid = await oturumAc();
+    final girilen = yasliKodu?.trim() ?? '';
+    String kod;
+    if (girilen.length == 6) {
+      await _odayaKatil(kod: girilen, uid: uid, rol: 'akraba', isim: isim);
+      kod = girilen;
+    } else {
+      kod = await _odaOlustur(uid: uid, rol: 'akraba', isim: isim);
+    }
+    await _yerelKaydet(uid: uid, rol: 'akraba', isim: isim, kod: kod);
+    return kod;
+  }
+
+  /// Yaşlı kaydı: akrabanın verdiği kodla odaya katılır.
+  /// Kod boşsa yeni oda oluşturur. Başarısızsa false döner.
+  static Future<bool> yasliKayit(String isim, String akrabaKodu) async {
+    try {
+      final girilen = akrabaKodu.trim();
+      if (girilen.isEmpty) {
+        await yasliKendiKoduIleKayit(isim);
+        return true;
       }
-
-      final prefs = await SharedPreferences.getInstance();
-      final yasliId = prefs.getString(AppConstants.prefKullaniciId) ??
-          'yasli_${DateTime.now().millisecondsSinceEpoch}';
-      final yasliIsim = prefs.getString(AppConstants.prefKullaniciIsim) ?? 'Yaşlı';
-      final trustedToken =
-          prefs.getString(AppConstants.prefTrustedToken) ?? trustedTokenUret();
-
-      final kullanici = KullaniciModel(
-        id: yasliId,
-        isim: yasliIsim,
-        rol: 'yasli',
-        eslesmeKodu: akrabaKodu,
-        trustedToken: trustedToken,
-      );
-      await _ref
-          .child('${AppConstants.kullanicilarPath}/$akrabaKodu/yasli')
-          .set(kullanici.toMap());
-
-      if (kontrol.value is Map) {
-        final akrabaMap = Map<String, dynamic>.from(kontrol.value as Map);
-        final relativeId = akrabaMap['id']?.toString() ?? 'akraba_$akrabaKodu';
-        final relativeName = akrabaMap['isim']?.toString() ?? 'Yakınınız';
-        final relativeToken =
-            akrabaMap['trustedToken']?.toString() ?? trustedToken;
-
-        await _trustedPairingKaydet(
-          elderId: yasliId,
-          elderName: yasliIsim,
-          relativeId: relativeId,
-          relativeName: relativeName,
-          pairingCode: akrabaKodu,
-          trustedToken: relativeToken,
-        );
-      }
-
-      // Mevcut listeye yeni kodu ekle (tekrar ekleme yapma)
-      final mevcut = _eslesmeKodlariListesiPrefs(prefs);
-      if (!mevcut.contains(akrabaKodu)) {
-        mevcut.add(akrabaKodu);
-        await prefs.setString(
-          AppConstants.prefEslesmeKodlari,
-          jsonEncode(mevcut),
-        );
-      }
-
-      debugPrint('✅ Yeni akraba başarıyla eklendi: $akrabaKodu');
+      final uid = await oturumAc();
+      await _odayaKatil(kod: girilen, uid: uid, rol: 'yasli', isim: isim);
+      await _yerelKaydet(uid: uid, rol: 'yasli', isim: isim, kod: girilen);
       return true;
     } catch (e) {
-      debugPrint('❌ Yeni akraba ekleme hatası: $e');
+      Guvenli.logla('yasliKayit', e);
       return false;
     }
   }
 
-  /// Yakın (Akraba) ekranından yaşlının ürettiği 6 haneli kodu girerek eşleşme sağlar
+  /// Yaşlı cihazında yeni oda (kendi kodu) oluşturur.
+  static Future<String> yasliKendiKoduIleKayit(String isim) async {
+    final uid = await oturumAc();
+    final kod = await _odaOlustur(uid: uid, rol: 'yasli', isim: isim);
+    await _yerelKaydet(uid: uid, rol: 'yasli', isim: isim, kod: kod);
+    return kod;
+  }
+
+  /// Yakın (akraba) ekranından yaşlının kodunu girerek eşleşir.
   static Future<bool> akrabaYasliKoduIleEsles(String yasliKodu) async {
     final kod = yasliKodu.trim();
     if (kod.length != 6) return false;
-
     try {
-      final yasliSnap = await _ref
-          .child('${AppConstants.kullanicilarPath}/$kod/yasli')
-          .get();
-      if (!yasliSnap.exists || yasliSnap.value is! Map) {
-        return false;
-      }
-
+      final uid = await oturumAc();
       final prefs = await SharedPreferences.getInstance();
-      final relativeId = prefs.getString(AppConstants.prefKullaniciId) ??
-          'akraba_${DateTime.now().millisecondsSinceEpoch}';
-      final relativeName =
+      final isim =
           prefs.getString(AppConstants.prefKullaniciIsim) ?? 'Yakınınız';
-      final trustedToken =
-          prefs.getString(AppConstants.prefTrustedToken) ?? trustedTokenUret();
-
-      final kullanici = KullaniciModel(
-        id: relativeId,
-        isim: relativeName,
-        rol: 'akraba',
-        eslesmeKodu: kod,
-        trustedToken: trustedToken,
-      );
-
-      await _ref
-          .child('${AppConstants.kullanicilarPath}/$kod/akraba')
-          .set(kullanici.toMap());
-
-      final yasliMap = Map<String, dynamic>.from(yasliSnap.value as Map);
-      final elderId = yasliMap['id']?.toString() ?? 'yasli_$kod';
-      final elderName = yasliMap['isim']?.toString() ?? 'Yaşlı Yakınınız';
-
-      await _trustedPairingKaydet(
-        elderId: elderId,
-        elderName: elderName,
-        relativeId: relativeId,
-        relativeName: relativeName,
-        pairingCode: kod,
-        trustedToken: trustedToken,
-      );
-
-      final mevcut = _eslesmeKodlariListesiPrefs(prefs);
-      if (!mevcut.contains(kod)) {
-        mevcut.add(kod);
-      }
-      await prefs.setString(
-        AppConstants.prefEslesmeKodlari,
-        jsonEncode(mevcut),
-      );
-      await prefs.setString(AppConstants.prefEslesmeKodu, kod);
-      await prefs.setString(AppConstants.prefTrustedToken, trustedToken);
+      await _odayaKatil(kod: kod, uid: uid, rol: 'akraba', isim: isim);
+      await _yerelKaydet(uid: uid, rol: 'akraba', isim: isim, kod: kod);
       return true;
     } catch (e) {
-      debugPrint('❌ Akraba yaşlı kodu ile eşleşme hatası: $e');
+      Guvenli.logla('akrabaYasliKoduIleEsles', e);
       return false;
     }
   }
 
-  /// Yakın (Akraba) ekranında birden fazla yaşlı varsa aktif yaşlı kodunu değiştirir
+  /// Yaşlı cihazı tek odada çalışır; ek akraba ekleme bu sürümde kapalıdır
+  /// (arayüzde gizli). Geriye uyumluluk için false döner.
+  static Future<bool> yasliYeniAkrabaEkle(String akrabaKodu) async => false;
+
+  /// Yakın (akraba) ekranında birden fazla yaşlı varsa aktif kodu değiştirir
   static Future<void> aktifEslesmeKodunuSec(String kod) async {
     final prefs = await SharedPreferences.getInstance();
     final mevcut = _eslesmeKodlariListesiPrefs(prefs);
-    if (!mevcut.contains(kod)) {
-      mevcut.add(kod);
-    }
-    await prefs.setString(
-      AppConstants.prefEslesmeKodlari,
-      jsonEncode(mevcut),
-    );
+    if (!mevcut.contains(kod)) mevcut.add(kod);
+    await prefs.setString(AppConstants.prefEslesmeKodlari, jsonEncode(mevcut));
     await prefs.setString(AppConstants.prefEslesmeKodu, kod);
   }
 
-  /// Yaşlı cihazından belirli bir akraba kodunun yetkisini kaldırır (silme)
-  static Future<bool> yasliAkrabaSil(String silinecekKod) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final mevcut = _eslesmeKodlariListesiPrefs(prefs);
-      if (mevcut.length <= 1) {
-        // Son kalan eşleşme kodunu silmeye izin verme (cihazın en az 1 kodu kalmalı)
-        return false;
-      }
-
-      mevcut.remove(silinecekKod);
-      await prefs.setString(
-        AppConstants.prefEslesmeKodlari,
-        jsonEncode(mevcut),
-      );
-      if (prefs.getString(AppConstants.prefEslesmeKodu) == silinecekKod &&
-          mevcut.isNotEmpty) {
-        await prefs.setString(AppConstants.prefEslesmeKodu, mevcut.first);
-      }
-
-      // Firebase'deki ilgili odadan yaşlı kaydını ve trusted_pairings verisini temizle
-      await _ref
-          .child('${AppConstants.kullanicilarPath}/$silinecekKod/yasli')
-          .remove();
-      await _ref
-          .child('${AppConstants.kullanicilarPath}/$silinecekKod/trusted_pairings')
-          .remove();
-      return true;
-    } catch (e) {
-      debugPrint('❌ Akraba silme hatası: $e');
-      return false;
-    }
-  }
-
-  /// SharedPrefs'ten tüm eşleşme kodlarını al (yaşlı için akraba kodları listesi)
+  /// SharedPrefs'ten tüm eşleşme kodlarını al
   static Future<List<String>> eslesmeKodlariniAl() async {
     final prefs = await SharedPreferences.getInstance();
     return _eslesmeKodlariListesiPrefs(prefs);
@@ -420,24 +297,59 @@ class AuthService {
     }
   }
 
-  /// Cihazda oturum açık mı kontrol et
+  /// Cihazda oturum açık mı kontrol et.
+  ///
+  /// Eski veri modelinden kalan kayıtlar veya kaybolmuş anonim oturum
+  /// (ör. tarayıcı verisi silindi) durumunda yerel kayıt temizlenir ve
+  /// giriş ekranı gösterilir.
   static Future<Map<String, String>?> girisKontrol() async {
     final prefs = await SharedPreferences.getInstance();
     final rol = prefs.getString(AppConstants.prefKullaniciRol);
     if (rol == null) return null;
 
+    if (prefs.getInt(AppConstants.prefSemaSurumu) != AppConstants.semaSurumu) {
+      debugPrint('ℹ️ Eski eşleşme kaydı bulundu; yeniden eşleştirme gerekiyor.');
+      await prefs.clear();
+      return null;
+    }
+
+    final kayitliUid = prefs.getString(AppConstants.prefKullaniciId) ?? '';
+    final kullanici = await _kayitliOturum();
+    if (kullanici == null || kullanici.uid != kayitliUid) {
+      debugPrint('ℹ️ Anonim oturum kaybolmuş; yeniden eşleştirme gerekiyor.');
+      await prefs.clear();
+      return null;
+    }
+
     return {
-      'id': prefs.getString(AppConstants.prefKullaniciId) ?? '',
+      'id': kayitliUid,
       'rol': rol,
       'isim': prefs.getString(AppConstants.prefKullaniciIsim) ?? '',
       'eslesmeKodu': prefs.getString(AppConstants.prefEslesmeKodu) ?? '',
-      'trustedToken': prefs.getString(AppConstants.prefTrustedToken) ?? '',
+      'trustedToken': '',
     };
   }
 
-  /// Çıkış yap — tüm yerel veriyi temizle
+  /// Çıkış yap — odalardaki yerini boşaltır (yeniden eşleşebilmek için)
+  /// ve tüm yerel veriyi temizler.
   static Future<void> cikis() async {
     final prefs = await SharedPreferences.getInstance();
+    final rol = prefs.getString(AppConstants.prefKullaniciRol);
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (rol != null && uid != null) {
+      for (final kod in _eslesmeKodlariListesiPrefs(prefs)) {
+        await Guvenli.dene<void>(
+          'cikis($kod)',
+          () => _odaRef(kod).update({
+            'uyeler/$uid': null,
+            'roller/$rol': null,
+            rol: null,
+          }),
+          varsayilan: null,
+          zamanAsimi: _islemZamanAsimi,
+        );
+      }
+    }
     await prefs.clear();
   }
 }

@@ -1,14 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../constants/app_constants.dart';
 import '../models/kullanici_model.dart';
+import '../utils/guvenli.dart';
 import 'auth_service.dart';
 
 class FirebaseService {
+  static const _zamanAsimi = Duration(seconds: 10);
+
   /// Tüm servislerin tutarlı biçimde `europe-west1` RTDB örneğini kullanması için
   static FirebaseDatabase get database => FirebaseDatabase.instanceFor(
         app: Firebase.app(),
@@ -16,6 +21,9 @@ class FirebaseService {
       );
 
   static DatabaseReference get _ref => database.ref();
+
+  static DatabaseReference _odaRef(String kod) =>
+      _ref.child('${AppConstants.kullanicilarPath}/$kod');
 
   /// Yeni bağlantı oturumu için benzersiz sessionId üretir
   static String sessionIdUret() {
@@ -40,220 +48,212 @@ class FirebaseService {
     return false;
   }
 
-  // ─── Eşleşme kodunu SharedPreferences'tan al ───────────────────────────────
   static Future<String?> _eslesmeKoduAl() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getString(AppConstants.prefEslesmeKodu);
   }
 
-  // ─── Akraba ismini Firebase'den çek ───────────────────────────────────────
-  static Future<String> akrabaIsmiAl() async {
-    final kod = await _eslesmeKoduAl();
-    if (kod == null) return 'Yakınınız';
-
-    final snapshot = await _ref
-        .child('${AppConstants.kullanicilarPath}/$kod/akraba/isim')
-        .get();
-    return snapshot.value?.toString() ?? 'Yakınınız';
+  /// Sunucu saati ile yerel saat arasındaki fark (ms). İstek tazeliği için kullanılır.
+  static Future<int> sunucuSaatFarki() async {
+    return Guvenli.dene<int>(
+      'sunucuSaatFarki',
+      () async {
+        final event = await _ref
+            .child('.info/serverTimeOffset')
+            .onValue
+            .first
+            .timeout(const Duration(seconds: 3));
+        final v = event.snapshot.value;
+        return v is num ? v.toInt() : 0;
+      },
+      varsayilan: 0,
+    );
   }
 
-  // ─── Yaşlı ismini Firebase'den çek ────────────────────────────────────────
-  static Future<String> yasliIsmiAl([String? kod]) async {
-    final eslesmeKodu = kod ?? await _eslesmeKoduAl();
-    if (eslesmeKodu == null || eslesmeKodu.isEmpty) return 'Yakınınız';
-
-    final snapshot = await _ref
-        .child('${AppConstants.kullanicilarPath}/$eslesmeKodu/yasli/isim')
-        .get();
-    return snapshot.value?.toString() ?? 'Yakınınız';
-  }
-
-  // ─── Akraba → Firebase: bağlantı isteği gönder (Trusted Token ile) ─────────
+  // ─── Akraba → Firebase: bağlantı isteği gönder ─────────────────────────────
   /// Akraba cihazı "Bağlan" butonuna bastığında çağrılır.
-  /// Eski/bayat WebRTC sinyallerini temizler ve `kullanicilar/$eslesmeKodu/istek`
-  /// altına `{ durum: 'baglan', sessionId, relativeId, trustedToken, zaman }` yazar.
+  /// Eski/bayat WebRTC sinyallerini temizler ve `aileler/$kod/istek`
+  /// altına `{ durum: 'baglan', sessionId, relativeId, zaman }` yazar.
+  /// Bu yazma, Cloud Function üzerinden yaşlı cihazına FCM wake-up gönderir.
   static Future<String> baglantiIstegiGonder(
     String eslesmeKodu, {
     String kalite = 'akici',
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    final relativeId = prefs.getString(AppConstants.prefKullaniciId) ?? '';
+    final relativeId = FirebaseAuth.instance.currentUser?.uid ??
+        prefs.getString(AppConstants.prefKullaniciId) ??
+        '';
     final relativeName =
         prefs.getString(AppConstants.prefKullaniciIsim) ?? 'Yakınınız';
-    final trustedToken = prefs.getString(AppConstants.prefTrustedToken) ?? '';
     final sessionId = sessionIdUret();
+    final oda = _odaRef(eslesmeKodu);
 
     // Bayat SDP offer/answer kalıntılarını temizle ki istemci eski oturuma bağlanmasın
-    try {
-      await _ref
-          .child('${AppConstants.kullanicilarPath}/$eslesmeKodu/${AppConstants.webrtcPath}')
-          .remove();
-    } catch (_) {}
+    await Guvenli.dene<void>(
+      'webrtc temizle',
+      () => oda.child(AppConstants.webrtcPath).remove(),
+      varsayilan: null,
+      zamanAsimi: _zamanAsimi,
+    );
 
-    await _ref
-        .child('${AppConstants.kullanicilarPath}/$eslesmeKodu/${AppConstants.istekPath}')
-        .set({
+    await oda.child(AppConstants.istekPath).set({
       'durum': 'baglan',
       'sessionId': sessionId,
       'relativeId': relativeId,
       'relativeName': relativeName,
-      'trustedToken': trustedToken,
       'kalite': kalite,
       'zaman': ServerValue.timestamp,
-    });
+    }).timeout(_zamanAsimi);
 
-    // Şeffaflık için bağlantı geçmişine (audit log) kaydet
-    try {
-      await _ref
-          .child('${AppConstants.kullanicilarPath}/$eslesmeKodu/gecmis')
-          .push()
-          .set({
+    // Şeffaflık için bağlantı geçmişine kaydet (yalnızca son kayıtlar okunur)
+    Guvenli.arkaPlanda(
+      'gecmis',
+      () => oda.child('gecmis').push().set({
         'relativeName': relativeName,
         'pairingCode': eslesmeKodu,
         'timestamp': ServerValue.timestamp,
-      });
-    } catch (_) {}
+      }),
+    );
 
     return sessionId;
   }
 
   /// Bağlantı isteğini iptal et / temizle
   static Future<void> baglantiIstegiIptal(String eslesmeKodu) async {
-    await _ref
-        .child('${AppConstants.kullanicilarPath}/$eslesmeKodu/${AppConstants.istekPath}')
-        .remove();
+    await Guvenli.dene<void>(
+      'baglantiIstegiIptal',
+      () => _odaRef(eslesmeKodu).child(AppConstants.istekPath).remove(),
+      varsayilan: null,
+      zamanAsimi: _zamanAsimi,
+    );
   }
 
-  /// Gelen bağlantı isteğinin `pairings/{elderId}/{relativeId}` veya
-  /// `kullanicilar/$eslesmeKodu` altında yetkili (trusted) olup olmadığını doğrular.
+  /// Gelen bağlantı isteğinin bu odanın kayıtlı akrabasından geldiğini doğrular.
+  /// (Database rules zaten yalnızca oda üyelerinin yazmasına izin verir; bu ek kontrol.)
   static Future<bool> baglantiIstegiYetkiliMi({
     required String eslesmeKodu,
     required Map<dynamic, dynamic> istekData,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    final kayitliKodlar = prefs.getString(AppConstants.prefEslesmeKodlari);
-    final tekKod = prefs.getString(AppConstants.prefEslesmeKodu);
-
-    // Cihazın kendi eşleştiği kodlardan biri mi? (Tam liste eşleşmesi)
     if (!eslesmeKoduKayitliMi(
       eslesmeKodu: eslesmeKodu,
-      kayitliKodlarJson: kayitliKodlar,
-      tekKod: tekKod,
+      kayitliKodlarJson: prefs.getString(AppConstants.prefEslesmeKodlari),
+      tekKod: prefs.getString(AppConstants.prefEslesmeKodu),
     )) {
       return false;
     }
 
     final relativeId = istekData['relativeId']?.toString() ?? '';
-    final gelenToken = istekData['trustedToken']?.toString() ?? '';
-    final elderId = prefs.getString(AppConstants.prefKullaniciId) ?? '';
+    if (relativeId.isEmpty) return false;
 
-    // 1. Öncelik: pairings/{elderId}/{relativeId} doğrula
-    if (elderId.isNotEmpty && relativeId.isNotEmpty) {
-      final pairingSnap = await _ref
-          .child('${AppConstants.pairingsPath}/$elderId/$relativeId')
-          .get();
-      if (pairingSnap.exists && pairingSnap.value is Map) {
-        final map = pairingSnap.value as Map;
-        final beklenenToken = map['trustedToken']?.toString() ?? '';
-        if (beklenenToken.isNotEmpty) {
-          return gelenToken.isNotEmpty && beklenenToken == gelenToken;
-        }
-        return true;
-      }
-
-      // 2. Öncelik: kullanicilar/$eslesmeKodu/trusted_pairings/$relativeId doğrula
-      final roomPairingSnap = await _ref
-          .child(
-              '${AppConstants.kullanicilarPath}/$eslesmeKodu/trusted_pairings/$relativeId')
-          .get();
-      if (roomPairingSnap.exists && roomPairingSnap.value is Map) {
-        final map = roomPairingSnap.value as Map;
-        final beklenenToken = map['trustedToken']?.toString() ?? '';
-        if (beklenenToken.isNotEmpty) {
-          return gelenToken.isNotEmpty && beklenenToken == gelenToken;
-        }
-        return true;
-      }
-    }
-
-    // 3. Geriye dönük uyumluluk: kullanicilar/$eslesmeKodu/akraba kaydı mevcut mu?
-    final akrabaSnap = await _ref
-        .child('${AppConstants.kullanicilarPath}/$eslesmeKodu/akraba')
-        .get();
-    if (!akrabaSnap.exists) return false;
-    if (akrabaSnap.value is Map) {
-      final akrabaMap = akrabaSnap.value as Map;
-      final beklenenToken = akrabaMap['trustedToken']?.toString() ?? '';
-      if (beklenenToken.isNotEmpty && gelenToken.isNotEmpty) {
-        return beklenenToken == gelenToken;
-      }
-    }
-    return true;
+    return Guvenli.dene<bool>(
+      'baglantiIstegiYetkiliMi',
+      () async {
+        final snap = await _odaRef(eslesmeKodu)
+            .child('roller/akraba')
+            .get()
+            .timeout(_zamanAsimi);
+        return snap.value?.toString() == relativeId;
+      },
+      varsayilan: false,
+    );
   }
 
-  // ─── Yaşlı bağlı mı kontrol (Stream) ──────────────────────────────────────────
+  // ─── Yaşlı bağlı mı kontrol (Stream) ────────────────────────────────────────
   static Stream<bool> yasliVarMiStream([String? kod]) async* {
     final eslesmeKodu = kod ?? await _eslesmeKoduAl();
     if (eslesmeKodu == null || eslesmeKodu.isEmpty) {
       yield false;
       return;
     }
-    final ref = _ref.child('${AppConstants.kullanicilarPath}/$eslesmeKodu/yasli');
-    yield* ref.onValue.map((event) {
-      return event.snapshot.exists;
-    });
+    yield* _odaRef(eslesmeKodu)
+        .child('roller/yasli')
+        .onValue
+        .map((event) => event.snapshot.exists)
+        .handleError((Object e) => Guvenli.logla('yasliVarMiStream', e));
   }
 
-  // ─── Eşleşen Yaşlı bilgisini canlı dinle ─────────────────────────────────────
+  // ─── Eşleşen Yaşlı bilgisini canlı dinle ────────────────────────────────────
   static Stream<KullaniciModel?> bagliYasliModelStream([String? kod]) async* {
     final eslesmeKodu = kod ?? await _eslesmeKoduAl();
     if (eslesmeKodu == null || eslesmeKodu.isEmpty) {
       yield null;
       return;
     }
-    final ref = _ref.child('${AppConstants.kullanicilarPath}/$eslesmeKodu/yasli');
-    yield* ref.onValue.map((event) {
-      if (!event.snapshot.exists || event.snapshot.value is! Map) {
-        return null;
-      }
-      final map = Map<String, dynamic>.from(event.snapshot.value as Map);
-      return KullaniciModel.fromMap(map);
-    });
+    yield* _odaRef(eslesmeKodu)
+        .child('yasli')
+        .onValue
+        .map((event) {
+          if (!event.snapshot.exists || event.snapshot.value is! Map) {
+            return null;
+          }
+          final map = Map<String, dynamic>.from(event.snapshot.value as Map);
+          return KullaniciModel.fromMap(map);
+        })
+        .handleError((Object e) => Guvenli.logla('bagliYasliModelStream', e));
   }
 
-  // ─── FCM token'ı Firebase'e kaydet (tüm eşleşmiş kodlar için) ─────────────
+  // ─── FCM token'ı Firebase'e kaydet ──────────────────────────────────────────
   static Future<void> fcmTokenKaydet(String token, String rol) async {
     final kodlar = await AuthService.eslesmeKodlariniAl();
-    if (kodlar.isEmpty) {
-      final tek = await _eslesmeKoduAl();
-      if (tek == null || tek.isEmpty) return;
-      kodlar.add(tek);
-    }
-
     for (final kod in kodlar) {
       if (kod.isEmpty) continue;
-      try {
-        await _ref
-            .child(
-                '${AppConstants.kullanicilarPath}/$kod/$rol/${AppConstants.fcmTokenKey}')
-            .set(token);
-      } catch (_) {}
+      await Guvenli.dene<void>(
+        'fcmTokenKaydet($kod)',
+        () => _odaRef(kod).child('$rol/${AppConstants.fcmTokenKey}').set(token),
+        varsayilan: null,
+        zamanAsimi: _zamanAsimi,
+      );
     }
-  }
-
-  // ─── Akrabanın FCM token'ını al (bildirim göndermek için) ─────────────────
-  static Future<String?> akrabaFcmTokenAl() async {
-    final kod = await _eslesmeKoduAl();
-    if (kod == null) return null;
-
-    final snapshot = await _ref
-        .child(
-            '${AppConstants.kullanicilarPath}/$kod/akraba/${AppConstants.fcmTokenKey}')
-        .get();
-    return snapshot.value?.toString();
   }
 
   // ─── Yaşlı Cihaz Telemetrisi (Pil & Çevrimiçi Durum) ────────────────────────
+
+  static StreamSubscription<DatabaseEvent>? _baglantiSub;
+  static List<String> _varlikKodlari = const [];
+
+  /// `.info/connected` dinlenir: Firebase bağlantısı her kurulduğunda
+  /// (internet geri geldi, uygulama öne geldi) çevrimiçi durumu ve
+  /// `onDisconnect` kancası otomatik yeniden kurulur.
+  static void yasliVarlikTakibiBaslat(List<String> eslesmeKodlari) {
+    _varlikKodlari = List.of(eslesmeKodlari);
+    if (_baglantiSub != null) return;
+    _baglantiSub = _ref.child('.info/connected').onValue.listen(
+      (event) {
+        if (event.snapshot.value != true) return;
+        for (final kod in _varlikKodlari) {
+          if (kod.isEmpty) continue;
+          final yasliRef = _odaRef(kod).child('yasli');
+          Guvenli.arkaPlanda('varlik($kod)', () async {
+            await yasliRef.onDisconnect().update({
+              'cevrimici': false,
+              'sonGorulme': ServerValue.timestamp,
+            });
+            await yasliRef.update({
+              'cevrimici': true,
+              'sonGorulme': ServerValue.timestamp,
+            });
+          });
+        }
+      },
+      onError: (Object e) => Guvenli.logla('.info/connected', e),
+    );
+  }
+
+  static Future<void> yasliVarlikTakibiDurdur() async {
+    await _baglantiSub?.cancel();
+    _baglantiSub = null;
+    for (final kod in _varlikKodlari) {
+      await Guvenli.dene<void>(
+        'onDisconnect.cancel($kod)',
+        () => _odaRef(kod).child('yasli').onDisconnect().cancel(),
+        varsayilan: null,
+        zamanAsimi: _zamanAsimi,
+      );
+    }
+    _varlikKodlari = const [];
+  }
+
   static Future<void> yasliTelemetriGuncelle({
     required List<String> eslesmeKodlari,
     required int pilSeviyesi,
@@ -261,42 +261,42 @@ class FirebaseService {
   }) async {
     for (final kod in eslesmeKodlari) {
       if (kod.isEmpty) continue;
-      final yasliRef = _ref.child('${AppConstants.kullanicilarPath}/$kod/yasli');
-      try {
-        await yasliRef.onDisconnect().update({
-          'cevrimici': false,
-          'sonGorulme': ServerValue.timestamp,
-        });
-        await yasliRef.update({
+      await Guvenli.dene<void>(
+        'telemetri($kod)',
+        () => _odaRef(kod).child('yasli').update({
           'pilSeviyesi': pilSeviyesi,
           'sarjOluyor': sarjOluyor,
           'cevrimici': true,
           'sonGorulme': ServerValue.timestamp,
-        });
-      } catch (_) {}
+        }),
+        varsayilan: null,
+        zamanAsimi: _zamanAsimi,
+      );
     }
   }
 
-  // ─── Bağlantı Geçmişini (Audit Log) Getir ────────────────────────────────────
+  // ─── Bağlantı Geçmişini (Audit Log) Getir ───────────────────────────────────
   static Future<List<BaglantiGecmisiModel>> baglantiGecmisiAl(
       List<String> eslesmeKodlari) async {
     final liste = <BaglantiGecmisiModel>[];
     for (final kod in eslesmeKodlari) {
       if (kod.isEmpty) continue;
       try {
-        final snap = await _ref
-            .child('${AppConstants.kullanicilarPath}/$kod/gecmis')
+        final snap = await _odaRef(kod)
+            .child('gecmis')
             .limitToLast(5)
-            .get();
+            .get()
+            .timeout(_zamanAsimi);
         if (snap.exists && snap.value is Map) {
-          final map = snap.value as Map;
-          for (final entry in map.values) {
+          for (final entry in (snap.value as Map).values) {
             if (entry is Map) {
               liste.add(BaglantiGecmisiModel.fromMap(entry));
             }
           }
         }
-      } catch (_) {}
+      } catch (e) {
+        Guvenli.logla('baglantiGecmisiAl($kod)', e);
+      }
     }
     liste.sort((a, b) => b.timestamp.compareTo(a.timestamp));
     return liste.take(5).toList();

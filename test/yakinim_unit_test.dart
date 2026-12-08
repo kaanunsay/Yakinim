@@ -7,12 +7,13 @@ import 'package:yakinim/core/models/kullanici_model.dart';
 import 'package:yakinim/core/services/auth_service.dart';
 import 'package:yakinim/core/services/firebase_service.dart';
 import 'package:yakinim/core/services/webrtc_service.dart';
+import 'package:yakinim/core/utils/guvenli.dart';
 import 'package:yakinim/features/akraba/screens/akraba_ana_sayfa.dart';
 import 'package:yakinim/features/auth/screens/giris_ekrani.dart';
 import 'package:yakinim/features/yasli/screens/yasli_ana_sayfa.dart';
 
 void main() {
-  group('Yakınım — Modeller ve Trusted Pairing Birim Testleri', () {
+  group('Yakınım — Modeller ve Yardımcı Birim Testleri', () {
     test('KullaniciModel toMap ve fromMap serileştirmesi doğru çalışır', () {
       final model = KullaniciModel(
         id: 'yasli_1001',
@@ -57,28 +58,44 @@ void main() {
       expect(parsed.sonGorulme, isNull);
     });
 
-    test('TrustedPairingModel pairings/{elderId}/{relativeId} şemasını korur', () {
-      final pairing = TrustedPairingModel(
-        elderId: 'yasli_1',
-        elderName: 'Mehmet Amca',
-        relativeId: 'akraba_2',
-        relativeName: 'Kaan',
-        pairingCode: '123456',
-        trustedToken: 'guvenli_token_32_karakter_uzunluk',
-        createdAt: 1710000000000,
+    test('IslemKilidi çift dokunmada işlemi yalnızca bir kez çalıştırır', () async {
+      final kilit = IslemKilidi(bekleme: const Duration(milliseconds: 50));
+      var sayac = 0;
+      Future<void> islem() async {
+        sayac++;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+
+      final sonuclar = await Future.wait([
+        kilit.calistir(islem),
+        kilit.calistir(islem),
+        kilit.calistir(islem),
+      ]);
+      expect(sayac, 1);
+      expect(sonuclar.where((s) => s).length, 1);
+
+      // Bekleme süresi dolmadan gelen çağrı da yok sayılır
+      expect(await kilit.calistir(islem), isFalse);
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(await kilit.calistir(islem), isTrue);
+      expect(sayac, 2);
+    });
+
+    test('Guvenli.dene hata ve zaman aşımında varsayılan döner', () async {
+      expect(
+        await Guvenli.dene<int>('test', () async => throw Exception('x'),
+            varsayilan: 7),
+        7,
       );
-
-      final map = pairing.toMap();
-      expect(map['status'], 'trusted');
-
-      final parsed = TrustedPairingModel.fromMap(map);
-      expect(parsed.elderId, 'yasli_1');
-      expect(parsed.elderName, 'Mehmet Amca');
-      expect(parsed.relativeId, 'akraba_2');
-      expect(parsed.relativeName, 'Kaan');
-      expect(parsed.pairingCode, '123456');
-      expect(parsed.trustedToken, 'guvenli_token_32_karakter_uzunluk');
-      expect(parsed.createdAt, 1710000000000);
+      expect(
+        await Guvenli.dene<int>(
+          'test',
+          () => Future<int>.delayed(const Duration(seconds: 1), () => 1),
+          varsayilan: 9,
+          zamanAsimi: const Duration(milliseconds: 10),
+        ),
+        9,
+      );
     });
 
     test('BaglantiGecmisiModel serileştirmesi ve varsayılanları doğru çalışır', () {
@@ -276,8 +293,21 @@ void main() {
       final kodlar = await AuthService.eslesmeKodlariniAl();
       expect(kodlar, containsAll(['111111', '222222']));
 
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(AppConstants.prefEslesmeKodu), '222222');
+    });
+
+    test('girisKontrol eski veri modelinden kalan kaydı temizler (yeniden eşleştirme)', () async {
+      SharedPreferences.setMockInitialValues({
+        AppConstants.prefKullaniciId: 'yasli_eski',
+        AppConstants.prefKullaniciRol: 'yasli',
+        AppConstants.prefEslesmeKodu: '123456',
+      });
+
       final kontrol = await AuthService.girisKontrol();
-      expect(kontrol?['eslesmeKodu'], '222222');
+      expect(kontrol, isNull);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(AppConstants.prefKullaniciRol), isNull);
     });
   });
 
