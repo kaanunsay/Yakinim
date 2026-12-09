@@ -19,7 +19,7 @@ import androidx.core.app.NotificationCompat
  *
  * PRD 3:
  * - Uygulama arka plandayken bile bağlantıyı canlı tutar; kalıcı bildirim gösterir ("Yakınım Koruma Aktif").
- * - Android 14+ uyumlu MediaProjection ve veri senkronizasyonu (dataSync) foregroundServiceType destekler.
+ * - Android 14+ uyumlu: koruma için specialUse, ekran paylaşımında mediaProjection|specialUse.
  */
 class ScreenCaptureService : Service() {
 
@@ -39,7 +39,7 @@ class ScreenCaptureService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
 
     // Aktif bir ekran paylaşımı varken gelen "protection" çağrısı FGS tipini
-    // dataSync'e düşürüp projeksiyonu kesmesin diye tutulur.
+    // yalnızca koruma tipine düşürüp projeksiyonu kesmesin diye tutulur.
     private var projeksiyonAktif = false
 
     override fun onCreate() {
@@ -62,23 +62,34 @@ class ScreenCaptureService : Service() {
         Log.i(TAG, "onStartCommand mode=$mode")
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val dataSync = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            // Koruma için specialUse: dataSync'in aksine Android 15'te açılışta
+            // başlatılabilir ve günlük 6 saat sınırı yoktur.
+            val koruma = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             if (mode == MODE_PROJECTION || projeksiyonAktif) {
                 try {
                     startForeground(
                         NOTIFICATION_ID, notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or dataSync
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or koruma
                     )
                     projeksiyonAktif = true
-                    Log.i(TAG, "FGS tipi: mediaProjection|dataSync")
+                    Log.i(TAG, "FGS tipi: mediaProjection|specialUse")
+                    return START_STICKY
                 } catch (e: Exception) {
                     // İzin tokenı yoksa/projeksiyon bittiyse tip reddedilir; koruma olarak devam et
                     projeksiyonAktif = false
                     Log.w(TAG, "mediaProjection FGS reddedildi: ${e.message}")
-                    startForeground(NOTIFICATION_ID, notification, dataSync)
                 }
-            } else {
-                startForeground(NOTIFICATION_ID, notification, dataSync)
+            }
+            try {
+                startForeground(NOTIFICATION_ID, notification, koruma)
+                Log.i(TAG, "FGS tipi: specialUse")
+            } catch (e: Exception) {
+                // Sistem foreground'a izin vermezse servis yarım kalmasın; FCM uyandırması
+                // veya uygulamanın bir sonraki açılışı servisi yeniden başlatır.
+                Log.w(TAG, "Koruma FGS başlatılamadı: ${e.message}")
+                isRunning = false
+                stopSelf()
+                return START_NOT_STICKY
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {

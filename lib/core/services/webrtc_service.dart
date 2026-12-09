@@ -823,7 +823,9 @@ class WebRtcService {
             _uzakStream = local;
             _uzakStreamController.add(_uzakStream);
             _setDurum(WebRtcDurum.bagli);
-          }).catchError((Object e) => Guvenli.logla('createLocalMediaStream', e));
+          }).catchError((Object e) {
+            Guvenli.logla('createLocalMediaStream', e);
+          });
         }
       };
 

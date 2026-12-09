@@ -13,7 +13,9 @@
     <!-- Arka planda çalışma — ekran paylaşımı ve koruma servisi için zorunlu -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Koruma servisi: specialUse (dataSync değil). Android 15'te dataSync
+         açılışta (BOOT_COMPLETED) başlatılamaz ve günde 6 saatle sınırlıdır. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <!-- PRD 2.1: Yaşlı cihazı sistem izinleri (Overlay & Pil Optimizasyonu) -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -86,8 +88,13 @@
         <!-- Custom Foreground Service: "Yakınım Koruma Aktif" & Android 14+ MediaProjection -->
         <service
             android:name=".ScreenCaptureService"
-            android:foregroundServiceType="mediaProjection|dataSync"
-            android:exported="false" />
+            android:foregroundServiceType="mediaProjection|specialUse"
+            android:exported="false">
+            <!-- Play Console "special use" beyanı için açıklama -->
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Yaşlı/engelli kullanıcının cihazı, yakınının uzaktan destek bağlantı isteklerini sürekli dinler; istek gelince ekran paylaşımı başlatılır." />
+        </service>
 
         <!--
             FCM "wake_up" data mesajı: akraba bağlanmak istediğinde uygulama
