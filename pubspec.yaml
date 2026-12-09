@@ -33,3 +33,9 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+
+# flutter_webrtc'nin Android 14 ekran paylaşımı yaması projede tutulur
+# (ayrıntı: packages/flutter_webrtc/YAKINIM_YAMASI.md).
+dependency_overrides:
+  flutter_webrtc:
+    path: packages/flutter_webrtc
