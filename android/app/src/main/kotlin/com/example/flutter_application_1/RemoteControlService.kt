@@ -66,6 +66,17 @@ class RemoteControlService : AccessibilityService() {
         /** Servisin aktif olup olmadığını kontrol et */
         fun isActive(): Boolean = instance != null
 
+        /**
+         * Ekran yakalayıcı yalnızca ekran değişince kare üretir. Yeni bağlanan akraba
+         * hareketsiz ekranda siyah görmesin diye görünmez 1px katmanı kısa süre
+         * ekleyip kaldırarak yeniden çizim (ve dolayısıyla yeni kare) tetikler.
+         */
+        fun ekraniTazele(): Boolean {
+            val svc = instance ?: return false
+            svc.handler.post { svc.gorunmezKatmanCiz() }
+            return true
+        }
+
         // MediaProjection onay penceresini tetikleyecek paket adları (AOSP, Samsung, Xiaomi, Huawei, OPPO/OnePlus)
         private val MEDIA_PROJECTION_PACKAGES = setOf(
             "android",
@@ -137,7 +148,49 @@ class RemoteControlService : AccessibilityService() {
         Log.i(TAG, "✅ Uzaktan kontrol servisi başladı")
     }
 
+    private var tazelemeKatmani: android.view.View? = null
+
+    /** Ana thread'de çağrılır: görünmez 1px katmanı ekler, kısa süre sonra kaldırır. */
+    private fun gorunmezKatmanCiz() {
+        if (tazelemeKatmani != null) return // zaten bir tazeleme sürüyor
+        try {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val view = android.view.View(this).apply {
+                // Alfa 1/255: gözle görünmez ama SurfaceFlinger katmanı birleştirir
+                setBackgroundColor(0x01000000)
+            }
+            val params = WindowManager.LayoutParams(
+                1, 1,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                android.graphics.PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            }
+            wm.addView(view, params)
+            tazelemeKatmani = view
+            handler.postDelayed({
+                try {
+                    wm.removeView(view)
+                } catch (_: Exception) {}
+                tazelemeKatmani = null
+            }, 250)
+            Log.i(TAG, "🔄 Ekran tazeleme katmanı çizildi")
+        } catch (e: Exception) {
+            tazelemeKatmani = null
+            Log.w(TAG, "Ekran tazeleme başarısız: ${e.message}")
+        }
+    }
+
     override fun onUnbind(intent: Intent?): Boolean {
+        tazelemeKatmani?.let { v ->
+            try {
+                (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(v)
+            } catch (_: Exception) {}
+        }
+        tazelemeKatmani = null
         instance = null
         Log.i(TAG, "⏹️ Uzaktan kontrol servisi durdu")
         return super.onUnbind(intent)

@@ -221,6 +221,10 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(true)
                 }
+                // Hareketsiz ekranda yeni bağlanan akrabaya kare gitmesi için yeniden çizim
+                "ekraniTazele" -> {
+                    result.success(RemoteControlService.ekraniTazele())
+                }
                 "stopScreenCaptureService" -> {
                     val serviceIntent = Intent(this, ScreenCaptureService::class.java)
                     stopService(serviceIntent)

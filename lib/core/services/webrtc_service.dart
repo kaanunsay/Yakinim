@@ -419,6 +419,17 @@ class WebRtcService {
         if (!guncelMi()) return;
         if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
           _setDurum(WebRtcDurum.bagli);
+          // Yeniden kullanılan stream hareketsiz ekranda kare üretmez; akraba siyah
+          // görmesin diye birkaç kez yeniden çizim tetikle (encoder ısınana kadar).
+          for (final ms in const [300, 1200, 3000]) {
+            Future.delayed(Duration(milliseconds: ms), () {
+              if (!guncelMi()) return;
+              Guvenli.arkaPlanda(
+                'ekraniTazele',
+                () => _mediaProjectionChannel.invokeMethod<bool>('ekraniTazele'),
+              );
+            });
+          }
         } else if (state ==
             RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
           // Geçici dalgalanma: önce ICE restart; 10 sn sonra hâlâ kopuksa temizle
