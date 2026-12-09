@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -10,6 +11,18 @@ import '../constants/app_constants.dart';
 import '../models/kullanici_model.dart';
 import '../utils/guvenli.dart';
 import 'firebase_service.dart';
+
+/// Açılışta kayıtlı anonim oturumun durumu.
+enum OturumDurumu {
+  /// Oturum yerel kayıtla eşleşiyor.
+  gecerli,
+
+  /// Auth kesin olarak oturum olmadığını ya da başka uid olduğunu söyledi.
+  kayip,
+
+  /// Zaman aşımı / hata: karar verilemedi, yerel kayıt korunur.
+  belirsiz,
+}
 
 /// Eşleştirme sırasında kullanıcıya gösterilebilecek hata.
 class EslesmeHatasi implements Exception {
@@ -55,17 +68,33 @@ class AuthService {
     return uid;
   }
 
-  /// Web'de oturum IndexedDB'den asenkron yüklenir; ilk durumu bekler.
-  static Future<User?> _kayitliOturum() async {
-    final auth = FirebaseAuth.instance;
-    if (auth.currentUser != null) return auth.currentUser;
+  /// Kayıtlı anonim oturumun hâlâ geçerli olup olmadığını denetler.
+  ///
+  /// Yalnızca Auth kesin bir cevap verdiğinde (oturum yok / farklı uid)
+  /// [OturumDurumu.kayip] döner. Zaman aşımı veya hata [OturumDurumu.belirsiz]
+  /// sayılır: yavaş açılış yüzünden eşleşme kaydı asla silinmemeli.
+  /// Web'de oturum IndexedDB'den asenkron yüklendiği için ilk durum beklenir.
+  static Future<OturumDurumu> oturumDogrula(String kayitliUid) async {
     try {
-      return await auth
-          .authStateChanges()
-          .first
-          .timeout(const Duration(seconds: 8));
-    } catch (_) {
-      return auth.currentUser;
+      final auth = FirebaseAuth.instance;
+      var kullanici = auth.currentUser;
+      if (kullanici == null) {
+        try {
+          kullanici = await auth
+              .authStateChanges()
+              .first
+              .timeout(const Duration(seconds: 8));
+        } on TimeoutException {
+          return OturumDurumu.belirsiz;
+        }
+      }
+      if (kullanici == null || kullanici.uid != kayitliUid) {
+        return OturumDurumu.kayip;
+      }
+      return OturumDurumu.gecerli;
+    } catch (e) {
+      Guvenli.logla('oturumDogrula', e);
+      return OturumDurumu.belirsiz;
     }
   }
 
@@ -294,6 +323,9 @@ class AuthService {
   /// Eski veri modelinden kalan kayıtlar veya kaybolmuş anonim oturum
   /// (ör. tarayıcı verisi silindi) durumunda yerel kayıt temizlenir ve
   /// giriş ekranı gösterilir.
+  ///
+  /// Firebase başlatılmış olmalıdır. Oturum doğrulanamazsa (zaman aşımı/hata)
+  /// yerel kayıt korunur ve kullanıcı kendi ekranına yönlendirilir.
   static Future<Map<String, String>?> girisKontrol() async {
     final prefs = await SharedPreferences.getInstance();
     final rol = prefs.getString(AppConstants.prefKullaniciRol);
@@ -306,11 +338,14 @@ class AuthService {
     }
 
     final kayitliUid = prefs.getString(AppConstants.prefKullaniciId) ?? '';
-    final kullanici = await _kayitliOturum();
-    if (kullanici == null || kullanici.uid != kayitliUid) {
+    final durum = await oturumDogrula(kayitliUid);
+    if (durum == OturumDurumu.kayip) {
       debugPrint('ℹ️ Anonim oturum kaybolmuş; yeniden eşleştirme gerekiyor.');
       await prefs.clear();
       return null;
+    }
+    if (durum == OturumDurumu.belirsiz) {
+      debugPrint('ℹ️ Oturum doğrulanamadı; yerel kayıtla devam ediliyor.');
     }
 
     return {

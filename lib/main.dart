@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/services/auth_service.dart';
 import 'core/services/notification_service.dart';
 import 'core/utils/guvenli.dart';
+import 'features/auth/screens/acilis_ekrani.dart';
 import 'features/auth/screens/giris_ekrani.dart';
 import 'features/yasli/screens/yasli_ana_sayfa.dart';
 import 'features/akraba/screens/akraba_ana_sayfa.dart';
@@ -25,39 +26,43 @@ void main() {
       return true;
     };
 
-    await Guvenli.dene<void>(
-      'Firebase.initializeApp',
-      _firebaseBaslat,
-      varsayilan: null,
-      zamanAsimi: const Duration(seconds: 15),
-    );
-
-    final kullanici = await Guvenli.dene<Map<String, String>?>(
-      'girisKontrol',
-      AuthService.girisKontrol,
-      varsayilan: null,
-      zamanAsimi: const Duration(seconds: 15),
-    );
-
-    runApp(
-      ProviderScope(
-        child: YakinimApp(kullanici: kullanici),
-      ),
-    );
-
-    // Push bildirim servisi açılışı bekletmesin: runApp'ten sonra arka planda başlat.
-    if (kullanici != null) {
-      Guvenli.arkaPlanda(
-        'NotificationService.baslat',
-        () => NotificationService.baslat(kullanici['rol']!),
-      );
-    }
+    // Firebase ve oturum kontrolü açılış ekranında beklenir (bkz. _acilis).
+    runApp(const ProviderScope(child: YakinimApp()));
   }, (error, stack) {
     Guvenli.logla('runZonedGuarded', error, stack);
   });
 }
 
-Future<void> _firebaseBaslat() async {
+/// Açılış: Firebase hazır olana kadar SÜRE SINIRI OLMADAN bekler, sonra kayıtlı
+/// kullanıcıyı belirler. Yavaş cihazda zaman aşımına düşüp kayıtlı yaşlıya
+/// giriş (rol seçme) ekranı göstermek yeniden kayda yol açabileceği için,
+/// beklerken yalnızca açılış ekranı gösterilir.
+Future<Map<String, String>?> _acilis() async {
+  await _firebaseBaslat();
+  final kullanici = await AuthService.girisKontrol();
+  // Push bildirim servisi açılışı bekletmesin
+  if (kullanici != null) {
+    Guvenli.arkaPlanda(
+      'NotificationService.baslat',
+      () => NotificationService.baslat(kullanici['rol']!),
+    );
+  }
+  return kullanici;
+}
+
+/// Eşzamanlı/yinelenen çağrılar aynı başlatmayı bekler; hata olursa
+/// sonraki çağrı ("Tekrar dene") yeniden dener.
+Future<void>? _firebaseBaslatma;
+
+Future<void> _firebaseBaslat() {
+  final f = _firebaseBaslatma ??= _firebaseBaslatIc();
+  return f.catchError((Object e, StackTrace st) {
+    if (identical(_firebaseBaslatma, f)) _firebaseBaslatma = null;
+    return Future<void>.error(e, st);
+  });
+}
+
+Future<void> _firebaseBaslatIc() async {
   if (Firebase.apps.isNotEmpty) return;
   if (kIsWeb) {
     await Firebase.initializeApp(
@@ -77,21 +82,36 @@ Future<void> _firebaseBaslat() async {
   }
 }
 
-class YakinimApp extends StatelessWidget {
-  final Map<String, String>? kullanici;
-  const YakinimApp({super.key, this.kullanici});
+class YakinimApp extends StatefulWidget {
+  const YakinimApp({super.key});
+
+  @override
+  State<YakinimApp> createState() => _YakinimAppState();
+}
+
+class _YakinimAppState extends State<YakinimApp> {
+  late Future<Map<String, String>?> _acilisIslemi = _acilis();
+
+  void _tekrarDene() => setState(() => _acilisIslemi = _acilis());
 
   @override
   Widget build(BuildContext context) {
-    Widget anaSayfa;
-
-    if (kullanici == null) {
-      anaSayfa = const GirisEkrani();
-    } else if (kullanici!['rol'] == 'yasli') {
-      anaSayfa = const YasliAnaSayfa();
-    } else {
-      anaSayfa = const AkrabaAnaSayfa();
-    }
+    final anaSayfa = FutureBuilder<Map<String, String>?>(
+      future: _acilisIslemi,
+      builder: (context, snap) {
+        if (snap.connectionState != ConnectionState.done) {
+          return const AcilisEkrani();
+        }
+        if (snap.hasError) {
+          Guvenli.logla('acilis', snap.error!, snap.stackTrace);
+          return AcilisEkrani(onTekrarDene: _tekrarDene);
+        }
+        final kullanici = snap.data;
+        if (kullanici == null) return const GirisEkrani();
+        if (kullanici['rol'] == 'yasli') return const YasliAnaSayfa();
+        return const AkrabaAnaSayfa();
+      },
+    );
 
     return MaterialApp(
       debugShowCheckedModeBanner: false,
