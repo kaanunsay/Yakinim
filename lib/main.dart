@@ -62,7 +62,7 @@ Future<void> _firebaseBaslat() async {
   if (kIsWeb) {
     await Firebase.initializeApp(
       options: const FirebaseOptions(
-        apiKey: "AIzaSyAHdmt0aOrCRIlU0rPsRl1JasY9DauJJ8M",
+        apiKey: "AIzaSyCOlWpBC88L06h7qDXbdRk2q1UZL_nqCNk",
         authDomain: "yakinim-2d372.firebaseapp.com",
         databaseURL:
             "https://yakinim-2d372-default-rtdb.europe-west1.firebasedatabase.app",

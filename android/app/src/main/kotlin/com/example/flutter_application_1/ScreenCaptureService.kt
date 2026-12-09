@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 
 /**
@@ -23,6 +24,7 @@ import androidx.core.app.NotificationCompat
 class ScreenCaptureService : Service() {
 
     companion object {
+        private const val TAG = "ScreenCaptureService"
         private const val CHANNEL_ID = "screen_capture_channel"
         private const val NOTIFICATION_ID = 1002
         const val EXTRA_MODE = "mode"
@@ -36,6 +38,10 @@ class ScreenCaptureService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
 
+    // Aktif bir ekran paylaşımı varken gelen "protection" çağrısı FGS tipini
+    // dataSync'e düşürüp projeksiyonu kesmesin diye tutulur.
+    private var projeksiyonAktif = false
+
     override fun onCreate() {
         super.onCreate()
         isRunning = true
@@ -45,22 +51,43 @@ class ScreenCaptureService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         isRunning = true
-        val mode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_PROTECTION
+        // Mod verilmemesi: null intent = START_STICKY yeniden başlatması → koruma.
+        // Extra'sız intent = flutter_webrtc getDisplayMedia (izin alındıktan hemen
+        // sonra) → projeksiyon. Koruma başlatan tüm çağrılar MODE_PROTECTION'ı açıkça verir.
+        val mode = when {
+            intent == null -> MODE_PROTECTION
+            else -> intent.getStringExtra(EXTRA_MODE) ?: MODE_PROJECTION
+        }
         val notification = createNotification(mode)
+        Log.i(TAG, "onStartCommand mode=$mode")
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val serviceType = if (mode == MODE_PROJECTION) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            } else {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val dataSync = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            if (mode == MODE_PROJECTION || projeksiyonAktif) {
+                try {
+                    startForeground(
+                        NOTIFICATION_ID, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or dataSync
+                    )
+                    projeksiyonAktif = true
+                    Log.i(TAG, "FGS tipi: mediaProjection|dataSync")
+                } catch (e: Exception) {
+                    // İzin tokenı yoksa/projeksiyon bittiyse tip reddedilir; koruma olarak devam et
+                    projeksiyonAktif = false
+                    Log.w(TAG, "mediaProjection FGS reddedildi: ${e.message}")
+                    startForeground(NOTIFICATION_ID, notification, dataSync)
                 }
+            } else {
+                startForeground(NOTIFICATION_ID, notification, dataSync)
             }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
-                startForeground(NOTIFICATION_ID, notification, serviceType)
-            } catch (_: Exception) {
+                startForeground(
+                    NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "startForeground hatası: ${e.message}")
                 startForeground(NOTIFICATION_ID, notification)
             }
         } else {
