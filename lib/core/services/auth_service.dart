@@ -41,14 +41,6 @@ class AuthService {
     return (100000 + random.nextInt(900000)).toString();
   }
 
-  /// Rastgele 32 karakterlik token (oturum kimlikleri vb. için)
-  static String trustedTokenUret() {
-    final random = Random.secure();
-    const chars =
-        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-    return List.generate(32, (_) => chars[random.nextInt(chars.length)]).join();
-  }
-
   // ─── Firebase Anonymous Auth ────────────────────────────────────────────────
 
   /// Cihazın kalıcı anonim oturumunu döner; yoksa oluşturur.

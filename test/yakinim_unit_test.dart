@@ -115,13 +115,12 @@ void main() {
       expect(fallback.pairingCode, '');
     });
 
-    test('AuthService kodUret 6 haneli sayısal kod ve trustedTokenUret 32 karakter üretir', () {
-      final kod = AuthService.kodUret();
-      expect(kod.length, 6);
-      expect(int.tryParse(kod), isNotNull);
-
-      final token = AuthService.trustedTokenUret();
-      expect(token.length, 32);
+    test('AuthService kodUret 6 haneli sayısal kod üretir', () {
+      for (var i = 0; i < 50; i++) {
+        final kod = AuthService.kodUret();
+        expect(kod.length, 6);
+        expect(int.tryParse(kod), isNotNull);
+      }
     });
 
     test('FirebaseService.eslesmeKoduKayitliMi tam liste eşleşmesi yapar (kısmi eşleşmeyi reddeder)', () {

@@ -313,15 +313,6 @@ class WebRtcService {
     return AppConstants.iceServers;
   }
 
-  // ─── YAŞLI: Ekran paylaşımını başlat (tek akraba) ──────────────────────────
-
-  /// Tek akraba ile ekran paylaşımı (geriye dönük uyumluluk).
-  static Future<bool> ekranPaylasimBaslat({
-    required String eslesmeKodu,
-  }) async {
-    return ekranPaylasimBaslatCoklu(eslesmeKodlari: [eslesmeKodu]);
-  }
-
   // ─── YAŞLI: Ekran paylaşımı ─────────────────────────────────────────────────
 
   /// Ekran paylaşımı başlatır. Tek bir MediaStream oluşturulur;
