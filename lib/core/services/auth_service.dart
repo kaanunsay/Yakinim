@@ -146,6 +146,15 @@ class AuthService {
       rol: profil,
       'davet': ServerValue.timestamp,
     }).timeout(_islemZamanAsimi);
+
+    // Üyelik indeksi: kurallar bununla "bir aileye üye mi" kontrolü yapar
+    // (ayarlar/turn okuma yetkisi). Hata olursa TURN'süz devam edilir.
+    await Guvenli.dene<void>(
+      'uyelik indeksi',
+      () => _ref.child('${AppConstants.uyelikPath}/$uid').set(kod),
+      varsayilan: null,
+      zamanAsimi: _islemZamanAsimi,
+    );
   }
 
   /// Karşı taraf henüz katılmamışsa katılım penceresini (30 dk) tazeler.
@@ -341,6 +350,14 @@ class AuthService {
           zamanAsimi: _islemZamanAsimi,
         );
       }
+    }
+    if (uid != null) {
+      await Guvenli.dene<void>(
+        'uyelik indeksi sil',
+        () => _ref.child('${AppConstants.uyelikPath}/$uid').remove(),
+        varsayilan: null,
+        zamanAsimi: _islemZamanAsimi,
+      );
     }
     await prefs.clear();
   }

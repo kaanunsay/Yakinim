@@ -4,8 +4,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Push bildirim (Android 13+) -->
+    <!-- Kalıcı "Koruma Aktif" bildirimi (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Kilit ekranında/arka planda gelen bağlantı isteğinde uygulamayı öne getirme (yedek yol) -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <!-- Titreşim -->
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -50,15 +52,6 @@
             </intent-filter>
         </activity>
 
-        <!-- FCM servisi -->
-        <service
-            android:name="com.google.firebase.messaging.FirebaseMessagingService"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="com.google.firebase.MESSAGING_EVENT" />
-            </intent-filter>
-        </service>
-
         <!--
             Uzaktan Kontrol — Accessibility Service
             Akrabanın dokunma komutlarını bu cihazda gerçekleştirir.
@@ -89,18 +82,6 @@
             android:foregroundServiceType="mediaProjection|dataSync"
             android:exported="false" />
 
-        <!--
-            FCM "wake_up" data mesajı: akraba bağlanmak istediğinde uygulama
-            kapalı olsa bile öne getirilir (Cloud Function: yasliyiUyandir).
-        -->
-        <receiver
-            android:name=".WakeUpReceiver"
-            android:exported="true"
-            android:permission="com.google.android.c2dm.permission.SEND">
-            <intent-filter>
-                <action android:name="com.google.android.c2dm.intent.RECEIVE" />
-            </intent-filter>
-        </receiver>
         <!-- Cihaz yeniden başlatıldığında koruma servisini otomatik başlat -->
         <receiver
             android:name=".BootReceiver"

@@ -255,6 +255,29 @@ void main() {
       expect(sifir, const Offset(0.5, 0.5));
     });
 
+    test('WebRtcService.turnAyarlariniCoz RTDB verisini iceServers biçimine çevirir', () {
+      final ok = WebRtcService.turnAyarlariniCoz({
+        'username': 'kullanici',
+        'credential': 'sifre',
+        'urls': ['turn:global.relay.metered.ca:80', 'turns:global.relay.metered.ca:443?transport=tcp'],
+      });
+      expect(ok, isNotNull);
+      expect(ok!.single['username'], 'kullanici');
+      expect((ok.single['urls'] as List).length, 2);
+
+      // RTDB, 0..n anahtarlı listeleri Map olarak da döndürebilir
+      final map = WebRtcService.turnAyarlariniCoz({
+        'username': 'u',
+        'credential': 'c',
+        'urls': {'0': 'turn:a:80', '1': 'stun:ignored:3478'},
+      });
+      expect((map!.single['urls'] as List), ['turn:a:80']);
+
+      expect(WebRtcService.turnAyarlariniCoz(null), isNull);
+      expect(WebRtcService.turnAyarlariniCoz({'username': 'u'}), isNull);
+      expect(WebRtcService.turnAyarlariniCoz({'username': 'u', 'credential': 'c', 'urls': []}), isNull);
+    });
+
     test('WebRtcService.hizliKaydirmaKomutuOlustur 4 yön ve sınırlandırmayı doğru üretir', () {
       final yukari = WebRtcService.hizliKaydirmaKomutuOlustur(dx: 0.0, dy: -0.35);
       expect(yukari['type'], 'scroll');

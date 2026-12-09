@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform;
 import 'package:flutter/material.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/models/kullanici_model.dart';
@@ -95,6 +97,7 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    Guvenli.arkaPlanda('bildirim izni', _bildirimIzniIste);
     Guvenli.arkaPlanda('yasli init', _akrabaKodlariniYukleVeDinle);
     _durumSub = WebRtcService.durumStream.listen((yeniDurum) {
       if (mounted) {
@@ -123,6 +126,13 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
       // ekrandaki bilgileri kullanıcıya hissettirmeden tazele.
       Guvenli.arkaPlanda('yasli resumed', _oneGelinceToparla);
     }
+  }
+
+  /// Android 13+: "Koruma Aktif" ve "Yakınınız bağlanıyor" bildirimleri için izin.
+  Future<void> _bildirimIzniIste() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    final durum = await Permission.notification.status;
+    if (!durum.isGranted) await Permission.notification.request();
   }
 
   Future<void> _oneGelinceToparla() async {

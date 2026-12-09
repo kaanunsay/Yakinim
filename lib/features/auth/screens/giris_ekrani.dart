@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/services/auth_service.dart';
-import '../../../core/services/notification_service.dart';
 import '../../../core/utils/guvenli.dart';
 import '../../yasli/screens/yasli_ana_sayfa.dart' show YasliAnaSayfa, akrabaIsimleriProvider;
 import '../../akraba/screens/akraba_ana_sayfa.dart' show AkrabaAnaSayfa, eslesmeKoduProvider, kullaniciIsmiProvider;
@@ -54,8 +53,6 @@ class _GirisEkraniState extends ConsumerState<GirisEkrani> {
             isimController.text.trim(),
             yasliKodu: girilenKod,
           );
-          Guvenli.arkaPlanda(
-              'FCM akraba', () => NotificationService.baslat('akraba'));
           ref.invalidate(eslesmeKoduProvider);
           ref.invalidate(kullaniciIsmiProvider);
           ref.invalidate(akrabaIsimleriProvider);
@@ -67,8 +64,6 @@ class _GirisEkraniState extends ConsumerState<GirisEkrani> {
           }
         } else {
           final kod = await AuthService.akrabaKayit(isimController.text.trim());
-          Guvenli.arkaPlanda(
-              'FCM akraba', () => NotificationService.baslat('akraba'));
           setState(() {
             olusturulanKod = kod;
             yukleniyor = false;
@@ -92,9 +87,6 @@ class _GirisEkraniState extends ConsumerState<GirisEkrani> {
             return;
           }
         }
-
-        Guvenli.arkaPlanda(
-            'FCM yasli', () => NotificationService.baslat('yasli'));
 
         ref.invalidate(eslesmeKoduProvider);
         ref.invalidate(kullaniciIsmiProvider);

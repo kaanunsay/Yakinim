@@ -9,9 +9,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.google.firebase.database.DataSnapshot
+import com.google.firebase.database.DatabaseError
+import com.google.firebase.database.DatabaseReference
+import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.database.ValueEventListener
+import org.json.JSONArray
 
 /**
  * ScreenCaptureService — Yakınım Kalıcı Koruma ve Ekran Yakalama Foreground Servisi
@@ -19,6 +28,11 @@ import androidx.core.app.NotificationCompat
  * PRD 3:
  * - Uygulama arka plandayken bile bağlantıyı canlı tutar; kalıcı bildirim gösterir ("Yakınım Koruma Aktif").
  * - Android 14+ uyumlu MediaProjection ve veri senkronizasyonu (dataSync) foregroundServiceType destekler.
+ *
+ * Cloud Function / FCM kullanılmaz. Bu servis Realtime Database'deki
+ * `aileler/{kod}/istek` düğümünü NATIVE olarak dinler; böylece Flutter motoru
+ * (uygulama arayüzü) kapalı olsa bile akrabanın bağlantı isteği alınır. İstek
+ * gelince MainActivity öne getirilir, Flutter açılır ve ekran paylaşımı başlar.
  */
 class ScreenCaptureService : Service() {
 
@@ -29,6 +43,15 @@ class ScreenCaptureService : Service() {
         const val MODE_PROTECTION = "protection"
         const val MODE_PROJECTION = "projection"
 
+        private const val TAG = "YakinimKoruma"
+        private const val DB_URL =
+            "https://yakinim-2d372-default-rtdb.europe-west1.firebasedatabase.app"
+        private const val ISTEK_CHANNEL_ID = "baglanti_istegi_channel"
+        private const val ISTEK_NOTIFICATION_ID = 1003
+        private const val ISTEK_GECERLILIK_MS = 90_000L
+        private const val YENIDEN_KUR_GECIKME_MS = 15_000L
+        private const val SAGLIK_KONTROL_MS = 10 * 60 * 1000L
+
         @Volatile
         var isRunning: Boolean = false
             private set
@@ -36,11 +59,35 @@ class ScreenCaptureService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
 
+    private val handler = Handler(Looper.getMainLooper())
+    private var database: FirebaseDatabase? = null
+    private val dinleyiciler = mutableMapOf<String, Pair<DatabaseReference, ValueEventListener>>()
+    private var offsetRef: DatabaseReference? = null
+    private var offsetListener: ValueEventListener? = null
+    @Volatile
+    private var sunucuSaatFarki = 0L
+    private val islenenOturumlar = LinkedHashSet<String>()
+
+    private val yenidenKur = Runnable { istekDinleyicileriniKur(zorla = true) }
+    private val saglikKontrolu = object : Runnable {
+        override fun run() {
+            try {
+                acquireWakeLock() // 24 saatlik süre dolmasın
+                database?.goOnline() // Doze sonrası takılı kalmış bağlantıyı canlandır
+                istekDinleyicileriniKur(zorla = false)
+            } catch (e: Exception) {
+                Log.w(TAG, "Sağlık kontrolü hatası: ${e.message}")
+            }
+            handler.postDelayed(this, SAGLIK_KONTROL_MS)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         isRunning = true
         createNotificationChannel()
         acquireWakeLock()
+        handler.postDelayed(saglikKontrolu, SAGLIK_KONTROL_MS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -67,13 +114,169 @@ class ScreenCaptureService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
+        acquireWakeLock()
+        // Servis yeniden başlatılsa (intent == null) bile dinleyiciler kurulur
+        istekDinleyicileriniKur(zorla = false)
+
         return START_STICKY
     }
 
     override fun onDestroy() {
         isRunning = false
+        handler.removeCallbacksAndMessages(null)
+        dinleyicileriKaldir()
         releaseWakeLock()
         super.onDestroy()
+    }
+
+    // ─── Realtime Database istek dinleyicisi (FCM yerine) ───────────────────────
+
+    private fun kayitliKodlar(): List<String> {
+        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        if (prefs.getString("flutter.kullanici_rol", null) != "yasli") return emptyList()
+        val kodlar = mutableListOf<String>()
+        try {
+            val json = prefs.getString("flutter.eslesme_kodlari", null)
+            if (!json.isNullOrEmpty()) {
+                val dizi = JSONArray(json)
+                for (i in 0 until dizi.length()) kodlar.add(dizi.getString(i))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Kod listesi okunamadı: ${e.message}")
+        }
+        val tek = prefs.getString("flutter.eslesme_kodu", null)
+        if (!tek.isNullOrEmpty() && !kodlar.contains(tek)) kodlar.add(tek)
+        return kodlar.filter { it.length == 6 }
+    }
+
+    /**
+     * `aileler/{kod}/istek` düğümlerini dinler. Aynı kod kümesi için tekrar
+     * çağrılması güvenlidir ([zorla] false ise bir şey yapmaz).
+     */
+    private fun istekDinleyicileriniKur(zorla: Boolean) {
+        try {
+            handler.removeCallbacks(yenidenKur)
+            val kodlar = kayitliKodlar()
+            if (kodlar.isEmpty()) {
+                dinleyicileriKaldir()
+                return
+            }
+            if (!zorla && kodlar.toSet() == dinleyiciler.keys) return
+
+            dinleyicileriKaldir()
+            val db = database ?: FirebaseDatabase.getInstance(DB_URL).also { database = it }
+
+            val farkRef = db.getReference(".info/serverTimeOffset")
+            val farkListener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    sunucuSaatFarki = (snapshot.value as? Number)?.toLong() ?: 0L
+                }
+                override fun onCancelled(error: DatabaseError) {}
+            }
+            farkRef.addValueEventListener(farkListener)
+            offsetRef = farkRef
+            offsetListener = farkListener
+
+            for (kod in kodlar) {
+                val ref = db.getReference("aileler/$kod/istek")
+                val listener = object : ValueEventListener {
+                    override fun onDataChange(snapshot: DataSnapshot) {
+                        istegiDegerlendir(kod, snapshot)
+                    }
+
+                    override fun onCancelled(error: DatabaseError) {
+                        // Ör. oturum henüz geri yüklenmedi: kısa süre sonra yeniden dene
+                        Log.w(TAG, "İstek dinleyicisi iptal ($kod): ${error.message}")
+                        handler.removeCallbacks(yenidenKur)
+                        handler.postDelayed(yenidenKur, YENIDEN_KUR_GECIKME_MS)
+                    }
+                }
+                ref.addValueEventListener(listener)
+                dinleyiciler[kod] = Pair(ref, listener)
+            }
+            Log.i(TAG, "✅ ${kodlar.size} oda dinleniyor")
+        } catch (e: Exception) {
+            Log.w(TAG, "Dinleyici kurulamadı: ${e.message}")
+            handler.removeCallbacks(yenidenKur)
+            handler.postDelayed(yenidenKur, YENIDEN_KUR_GECIKME_MS)
+        }
+    }
+
+    private fun dinleyicileriKaldir() {
+        try {
+            for ((_, cift) in dinleyiciler) cift.first.removeEventListener(cift.second)
+            val fr = offsetRef
+            val fl = offsetListener
+            if (fr != null && fl != null) fr.removeEventListener(fl)
+        } catch (e: Exception) {
+            Log.w(TAG, "Dinleyici kaldırılamadı: ${e.message}")
+        }
+        dinleyiciler.clear()
+        offsetRef = null
+        offsetListener = null
+    }
+
+    private fun istegiDegerlendir(kod: String, snapshot: DataSnapshot) {
+        try {
+            if ((snapshot.child("durum").value as? String) != "baglan") return
+            val oturum = snapshot.child("sessionId").value as? String ?: return
+
+            val zaman = (snapshot.child("zaman").value as? Number)?.toLong() ?: 0L
+            val simdi = System.currentTimeMillis() + sunucuSaatFarki
+            if (zaman > 0 && simdi - zaman > ISTEK_GECERLILIK_MS) return // bayat istek
+
+            if (!islenenOturumlar.add(oturum)) return // aynı oturum için tek uyandırma
+            while (islenenOturumlar.size > 20) {
+                islenenOturumlar.remove(islenenOturumlar.first())
+            }
+
+            Log.i(TAG, "📩 Bağlantı isteği alındı ($kod) → uygulama öne getiriliyor")
+            uygulamayiOneGetir()
+        } catch (e: Exception) {
+            Log.w(TAG, "İstek değerlendirilemedi: ${e.message}")
+        }
+    }
+
+    /**
+     * Uygulamayı öne getirir. "Diğer uygulamaların üzerinde göster" izni varsa
+     * arka plandan doğrudan açılır; ayrıca tam ekran bildirimle yedeklenir.
+     */
+    private fun uygulamayiOneGetir() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(MainActivity.EXTRA_WAKE_UP, true)
+        }
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "Activity doğrudan açılamadı: ${e.message}")
+        }
+
+        try {
+            val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pending = PendingIntent.getActivity(this, 1, intent, pendingFlags)
+            val bildirim = NotificationCompat.Builder(this, ISTEK_CHANNEL_ID)
+                .setContentTitle("Yakınınız bağlanıyor")
+                .setContentText("Yardım için ekranınız paylaşılacak. Açmak için dokunun.")
+                .setSmallIcon(android.R.drawable.ic_menu_share)
+                .setContentIntent(pending)
+                .setFullScreenIntent(pending, true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setAutoCancel(true)
+                .setTimeoutAfter(60_000L)
+                .build()
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(ISTEK_NOTIFICATION_ID, bildirim)
+        } catch (e: Exception) {
+            Log.w(TAG, "Bağlantı bildirimi gösterilemedi: ${e.message}")
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -114,7 +317,7 @@ class ScreenCaptureService : Service() {
         val body = if (mode == MODE_PROJECTION) {
             "Ekranınız şu anda yakınınızla paylaşılıyor ve uzaktan destek aktif."
         } else {
-            "Cihazınız yakınlarınızın uzaktan desteğine hazır şekilde korunmaktadır."
+            "Yakınlarınızın bağlantı isteği bekleniyor."
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -139,6 +342,15 @@ class ScreenCaptureService : Service() {
             }
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.createNotificationChannel(channel)
+
+            val istekKanali = NotificationChannel(
+                ISTEK_CHANNEL_ID,
+                "Yakınım Bağlantı İsteği",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Yakınınız size yardım etmek için bağlanırken gösterilir"
+            }
+            manager.createNotificationChannel(istekKanali)
         }
     }
 }

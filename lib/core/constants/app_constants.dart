@@ -5,17 +5,15 @@ class AppConstants {
   // Firebase veritabanı path'leri — her aile tek bir odada: aileler/{6 haneli kod}
   static const String kullanicilarPath = 'aileler';
   static const String webrtcPath = 'webrtc'; // aileler/$kod/webrtc (signaling)
+  static const String ayarlarPath = 'ayarlar'; // ayarlar/turn (yalnızca aile üyeleri okur)
+  static const String uyelikPath = 'uyelikler'; // uyelikler/{uid} = kod
   static const String istekPath = 'istek'; // aileler/$kod/istek (akraba bağlantı isteği)
-
-  /// Cloud Functions bölgesi (RTDB ile aynı bölge)
-  static const String functionsBolge = 'europe-west1';
 
   /// Yerel kayıt şeması. Değişirse eski kayıtlar temizlenip yeniden eşleştirme istenir.
   static const int semaSurumu = 2;
 
   // Genel anahtarlar
   static const String zamanKey = 'zaman';
-  static const String fcmTokenKey = 'fcm_token';
 
   // WebRTC sinyal anahtarları
   static const String sdpOfferKey = 'offer';
