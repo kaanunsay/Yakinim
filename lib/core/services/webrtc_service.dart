@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -274,28 +273,24 @@ class WebRtcService {
         'kaynak': kaynak,
       };
 
-  /// TURN sunucularını Cloud Function'dan alır (oda üyesi olduğumuz doğrulanır).
-  /// Alınamazsa STUN + varsayılan listeyle devam edilir; bağlantı yine denenir.
+  /// TURN bilgisini Realtime Database'den okur: `ayarlar/turn`
+  /// (kurallar gereği yalnızca bir aileye üye olan cihazlar okuyabilir).
+  ///
+  /// Beklenen biçim: `{ username, credential, urls: [ "turn:...", ... ] }`
+  /// Okunamazsa STUN (+ yedek genel TURN) ile devam edilir.
   static Future<List<Map<String, dynamic>>> _iceSunuculari(String kod) async {
     final taze = DateTime.now().difference(_iceOnbellekZamani) <
-        const Duration(minutes: 50);
+        const Duration(minutes: 30);
     if (_iceOnbellek != null && taze) return _iceOnbellek!;
 
     final sonuc = await Guvenli.dene<List<Map<String, dynamic>>?>(
-      'turnSunuculari',
+      'turnAyarlari',
       () async {
-        final cevap = await FirebaseFunctions.instanceFor(
-          region: AppConstants.functionsBolge,
-        ).httpsCallable('turnSunuculari').call({'kod': kod}).timeout(
-              const Duration(seconds: 6),
-            );
-        final data = cevap.data;
-        if (data is! Map || data['iceServers'] is! List) return null;
-        final liste = (data['iceServers'] as List)
-            .whereType<Map>()
-            .map((m) => Map<String, dynamic>.from(m))
-            .toList();
-        return liste.isEmpty ? null : liste;
+        final snap = await FirebaseService.database
+            .ref('${AppConstants.ayarlarPath}/turn')
+            .get()
+            .timeout(const Duration(seconds: 6));
+        return turnAyarlariniCoz(snap.value);
       },
       varsayilan: null,
     );
@@ -303,7 +298,6 @@ class WebRtcService {
     if (sonuc != null) {
       _iceOnbellek = [
         ...sonuc,
-        // STUN yedekleri her durumda kalsın
         ...AppConstants.iceServers
             .where((s) => s['urls'].toString().startsWith('stun:')),
       ];
@@ -311,6 +305,24 @@ class WebRtcService {
       return _iceOnbellek!;
     }
     return AppConstants.iceServers;
+  }
+
+  /// `ayarlar/turn` verisini WebRTC `iceServers` biçimine çevirir.
+  /// Geçersiz/eksik veri için null döner.
+  static List<Map<String, dynamic>>? turnAyarlariniCoz(Object? veri) {
+    if (veri is! Map) return null;
+    final kullanici = veri['username']?.toString() ?? '';
+    final sifre = veri['credential']?.toString() ?? '';
+    final ham = veri['urls'];
+    final urls = <String>[
+      if (ham is List) ...ham.map((e) => e.toString()),
+      if (ham is Map) ...ham.values.map((e) => e.toString()),
+      if (ham is String) ham,
+    ].where((u) => u.startsWith('turn:') || u.startsWith('turns:')).toList();
+    if (urls.isEmpty || kullanici.isEmpty || sifre.isEmpty) return null;
+    return [
+      {'urls': urls, 'username': kullanici, 'credential': sifre},
+    ];
   }
 
   // ─── YAŞLI: Ekran paylaşımı ─────────────────────────────────────────────────

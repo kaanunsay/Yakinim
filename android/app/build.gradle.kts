@@ -43,6 +43,10 @@ android {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
+    // Koruma servisi Realtime Database'i native olarak dinler (Flutter motoru kapalıyken de).
+    // Sürüm, FlutterFire'ın (firebase_core 3.15.x) kullandığı BoM ile aynı olmalı.
+    implementation(platform("com.google.firebase:firebase-bom:33.16.0"))
+    implementation("com.google.firebase:firebase-database")
 }
 
 flutter {

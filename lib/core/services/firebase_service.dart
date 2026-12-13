@@ -193,20 +193,6 @@ class FirebaseService {
         .handleError((Object e) => Guvenli.logla('bagliYasliModelStream', e));
   }
 
-  // ─── FCM token'ı Firebase'e kaydet ──────────────────────────────────────────
-  static Future<void> fcmTokenKaydet(String token, String rol) async {
-    final kodlar = await AuthService.eslesmeKodlariniAl();
-    for (final kod in kodlar) {
-      if (kod.isEmpty) continue;
-      await Guvenli.dene<void>(
-        'fcmTokenKaydet($kod)',
-        () => _odaRef(kod).child('$rol/${AppConstants.fcmTokenKey}').set(token),
-        varsayilan: null,
-        zamanAsimi: _zamanAsimi,
-      );
-    }
-  }
-
   // ─── Yaşlı Cihaz Telemetrisi (Pil & Çevrimiçi Durum) ────────────────────────
 
   static StreamSubscription<DatabaseEvent>? _baglantiSub;

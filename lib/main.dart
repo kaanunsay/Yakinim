@@ -6,7 +6,6 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/services/auth_service.dart';
-import 'core/services/notification_service.dart';
 import 'core/utils/guvenli.dart';
 import 'features/auth/screens/acilis_ekrani.dart';
 import 'features/auth/screens/giris_ekrani.dart';
@@ -40,13 +39,6 @@ void main() {
 Future<Map<String, String>?> _acilis() async {
   await _firebaseBaslat();
   final kullanici = await AuthService.girisKontrol();
-  // Push bildirim servisi açılışı bekletmesin
-  if (kullanici != null) {
-    Guvenli.arkaPlanda(
-      'NotificationService.baslat',
-      () => NotificationService.baslat(kullanici['rol']!),
-    );
-  }
   return kullanici;
 }
 

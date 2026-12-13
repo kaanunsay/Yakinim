@@ -5,55 +5,57 @@
     "aileler": {
       "$kod": {
         ".read": "auth != null && data.child('uyeler').child(auth.uid).exists()",
-
         "roller": {
           ".read": "auth != null",
           "$rol": {
             ".write": "auth != null && (($rol === 'yasli' || $rol === 'akraba') && ((!data.exists() && newData.val() === auth.uid && newData.parent().parent().child('uyeler').child(auth.uid).val() === $rol) || (data.val() === auth.uid && !newData.exists())))"
           }
         },
-
         "uyeler": {
           "$uid": {
             ".write": "auth != null && auth.uid === $uid && ((!data.exists() && (newData.val() === 'yasli' || newData.val() === 'akraba') && !root.child('aileler').child($kod).child('roller').child(newData.val()).exists() && (!root.child('aileler').child($kod).child('roller').exists() || root.child('aileler').child($kod).child('davet').val() > now - 1800000)) || (data.exists() && !newData.exists()))"
           }
         },
-
         "davet": {
           ".read": "auth != null",
           ".write": "auth != null && newData.parent().child('uyeler').child(auth.uid).exists()",
           ".validate": "newData.val() === now"
         },
-
         "yasli": {
           ".write": "auth != null && (newData.parent().child('uyeler').child(auth.uid).val() === 'yasli' || data.parent().child('uyeler').child(auth.uid).val() === 'yasli')",
           ".validate": "!newData.exists() || newData.child('id').val() === auth.uid"
         },
-
         "akraba": {
           ".write": "auth != null && (newData.parent().child('uyeler').child(auth.uid).val() === 'akraba' || data.parent().child('uyeler').child(auth.uid).val() === 'akraba')",
           ".validate": "!newData.exists() || newData.child('id').val() === auth.uid"
         },
-
         "istek": {
           ".write": "auth != null && ((!newData.exists() && data.parent().child('uyeler').child(auth.uid).exists()) || (data.parent().child('uyeler').child(auth.uid).val() === 'akraba' && newData.child('relativeId').val() === auth.uid))",
           ".validate": "!newData.exists() || (newData.hasChildren(['durum', 'sessionId', 'relativeId', 'zaman']) && newData.child('durum').isString())"
         },
-
         "webrtc": {
           ".write": "auth != null && data.parent().child('uyeler').child(auth.uid).exists()"
         },
-
         "gecmis": {
           ".write": "auth != null && data.parent().child('uyeler').child(auth.uid).exists()",
           "$logId": {
             ".validate": "newData.hasChildren(['relativeName', 'pairingCode', 'timestamp'])"
           }
         },
-
         "$diger": {
           ".write": false
         }
+      }
+    },
+    "ayarlar": {
+      "turn": {
+        ".read": "auth != null && root.child('uyelikler').child(auth.uid).exists()"
+      }
+    },
+    "uyelikler": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid && (!newData.exists() || (newData.isString() && root.child('aileler').child(newData.val()).child('uyeler').child($uid).exists()))"
       }
     }
   }

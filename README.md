@@ -9,24 +9,47 @@ sağlamlaştırılmıştır.
 
 ## Mimari (kısa)
 
+Her şey Firebase **Spark (ücretsiz) planında** çalışır: Cloud Functions ve FCM yoktur.
+
 | Parça | Ne yapar |
 | :--- | :--- |
 | Firebase Anonymous Auth | Her cihaza kalıcı bir `uid` verir |
 | RTDB `aileler/{kod}` | Tek aile odası: `uyeler`, `roller`, `davet`, `yasli`, `akraba`, `istek`, `webrtc`, `gecmis` |
 | `database.rules.json` | Odayı yalnızca üyeleri okuyup yazabilir; her rolde tek kişi, oda dolunca kod işe yaramaz |
-| Cloud Function `yasliyiUyandir` | Akraba "Bağlan"a basınca yaşlıya yüksek öncelikli FCM `wake_up` gönderir |
-| Android `WakeUpReceiver` | Uygulama kapalı olsa bile uygulamayı öne getirir; ekran paylaşımı otomatik başlar |
-| Cloud Function `turnSunuculari` | Oda üyelerine Cloudflare TURN bilgisi verir (mobil veri ↔ Wi‑Fi bağlantısı için) |
+| Android `ScreenCaptureService` | Kalıcı "Koruma Aktif" servisi; `aileler/{kod}/istek` düğümünü **native** dinler. Akraba "Bağlan"a basınca uygulamayı (kapalı olsa bile) öne getirir, ekran paylaşımı otomatik başlar |
+| `ayarlar/turn` (RTDB) | TURN bilgisi; yalnızca bir aileye üye cihazlar okuyabilir |
 | WebRTC | Ekran görüntüsü (video) + kontrol komutları (DataChannel) |
 
 ## 1. Firebase Console ayarları (bir kez)
 
 1. **Authentication → Sign-in method → Anonymous**: Etkinleştir.
-2. Projeyi **Blaze** planına geçir (Cloud Functions için gerekli; bu kullanımda maliyet pratikte sıfır).
-3. **Cloudflare TURN** (ücretsiz katman yeterli): Cloudflare Dashboard → Realtime → TURN Server
-   → yeni anahtar oluştur. `Turn Token ID` ve `API Token` değerlerini not et.
+2. **Realtime Database** açık olmalı (europe-west1). Plan: Spark yeterli.
+3. **TURN bilgisi (ücretsiz Metered hesabı)**: metered.ca'da ücretsiz hesap aç, bir TURN
+   kimlik bilgisi (username + credential) oluştur. Sonra Firebase Console → Realtime Database →
+   kök düğümün yanındaki **⋮ → JSON İçe Aktar** ile aşağıdakini `ayarlar` altına ekle
+   (ya da `ayarlar` düğümü oluşturup `turn` alt düğümünü elle gir). Metered panelindeki
+   sunucu adresini (`global.relay.metered.ca` yerine size verileni) kullanın:
 
-## 2. Sunucu tarafını yayınla
+```json
+{
+  "turn": {
+    "username": "METERED_KULLANICI_ADI",
+    "credential": "METERED_SIFRE",
+    "urls": [
+      "turn:global.relay.metered.ca:80",
+      "turn:global.relay.metered.ca:80?transport=tcp",
+      "turn:global.relay.metered.ca:443",
+      "turns:global.relay.metered.ca:443?transport=tcp"
+    ]
+  }
+}
+```
+
+> TURN girilmezse uygulama yine çalışır (STUN); ancak farklı ağlarda (dedenin mobil
+> verisi ↔ senin Wi‑Fi'n) görüntü gelmeme ihtimali artar. Bilgiler yalnızca aile
+> üyesi cihazlara okunabilir; Console'dan değiştirdiğinde en geç 30 dk içinde etkili olur.
+
+## 2. Kuralları yayınla
 
 ```bash
 npm install -g firebase-tools
@@ -34,23 +57,8 @@ firebase login
 ```
 
 ```bash
-cd functions && npm install && cd ..
+firebase deploy --only database
 ```
-
-```bash
-firebase functions:secrets:set CF_TURN_KEY_ID
-```
-
-```bash
-firebase functions:secrets:set CF_TURN_API_TOKEN
-```
-
-```bash
-firebase deploy --only database,functions
-```
-
-> TURN yapılandırılmazsa uygulama yine çalışır (yalnızca STUN); ancak farklı ağlarda
-> görüntü gelmeme ihtimali artar.
 
 ## 3. Akraba tarafı (Web) — iPhone için
 
@@ -78,7 +86,10 @@ sihirbazındaki tüm adımları tamamla:
 - **Erişilebilirlik → Yakınım Uzaktan Yardım**: açık (uzaktan dokunma için)
 - **Diğer uygulamaların üzerinde göster**: izin ver (kapalıyken uyandırma için şart)
 - **Pil optimizasyonu**: kapalı / kısıtlanmamış
-- **Bildirim izni**: ver
+- **Bildirim izni**: ver ("Koruma Aktif" bildirimi hep görünür kalmalı; kapatma)
+- Uygulamayı **son uygulamalardan kaydırıp kapatma** (kapatılırsa bazı üreticiler servisi de
+  durdurur; Xiaomi/Samsung/Huawei için aşağıdaki "Otomatik başlatma" ayarı şart)
+- Samsung ise: *Ayarlar → Pil → Arka plan kullanım sınırları → Uyku moduna alınmayan uygulamalar* → Yakınım ekle.
 - Xiaomi/Redmi ise ayrıca: *Ayarlar → Uygulamalar → Yakınım → Diğer izinler →
   "Arka planda çalışırken açılır pencereler"* ve *Otomatik başlatma* açık.
 
