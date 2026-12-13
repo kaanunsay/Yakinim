@@ -252,27 +252,31 @@ class RemoteControlService : AccessibilityService() {
 
             // Android 14+ (API 34+): Eğer açılır listede "Tek bir uygulama" / "A single app" seçiliyse
             // önce açılır listeyi aç ve 250ms sonra "Tüm ekran" seçeneğini seçmek üzere tekrar tara
+            // Durum makinesi (liste açıkken iki seçenek de görünür):
+            //  - İkisi de görünüyor  → liste açık: "Tüm ekran"ı seç
+            //  - Yalnız "tek uygulama" → liste kapalı, yanlış seçili: listeyi aç
+            //  - Yalnız "tüm ekran"  → doğru kapsam seçili: onay butonuna geç
+            // (Android 15'te liste açıkken "tek uygulama" da göründüğü için eski sürüm
+            //  her turda yine ona tıklayıp sonsuz döngüye giriyordu.)
+            var singleNode: AccessibilityNodeInfo? = null
+            var entireNode: AccessibilityNodeInfo? = null
             for (node in allNodes) {
                 val text = node.text?.toString()?.lowercase()?.trim() ?: continue
-                if (SINGLE_APP_TEXTS.any { text.contains(it) }) {
-                    val clicked = clickSelfOrParent(node)
-                    if (clicked) {
-                        Log.i(TAG, "🔄 Android 14+ kapsam seçici açıldı ('$text'), 'Tüm ekran' seçilecek")
-                        handler.postDelayed({ tryAutoConfirmProjectionDialog() }, 250)
-                        return
-                    }
-                }
+                if (singleNode == null && SINGLE_APP_TEXTS.any { text.contains(it) }) singleNode = node
+                if (entireNode == null && ENTIRE_SCREEN_TEXTS.any { text.contains(it) }) entireNode = node
             }
 
-            // Android 14+ (API 34+): "Tüm ekran" / "Entire screen" seçeneği listede görünüyorsa seç
-            for (node in allNodes) {
-                val text = node.text?.toString()?.lowercase()?.trim() ?: continue
-                if (ENTIRE_SCREEN_TEXTS.any { text.contains(it) }) {
-                    if (!node.isSelected && clickSelfOrParent(node)) {
-                        Log.i(TAG, "✅ 'Tüm ekran' kapsamı seçildi ('$text')")
-                        handler.postDelayed({ tryAutoConfirmProjectionDialog() }, 220)
-                        return
-                    }
+            if (entireNode != null && singleNode != null) {
+                if (clickSelfOrParent(entireNode)) {
+                    Log.i(TAG, "✅ 'Tüm ekran' kapsamı seçildi (liste açıktı)")
+                    handler.postDelayed({ tryAutoConfirmProjectionDialog() }, 300)
+                    return
+                }
+            } else if (singleNode != null) {
+                if (clickSelfOrParent(singleNode)) {
+                    Log.i(TAG, "🔄 Kapsam seçici açıldı, 'Tüm ekran' seçilecek")
+                    handler.postDelayed({ tryAutoConfirmProjectionDialog() }, 300)
+                    return
                 }
             }
 
