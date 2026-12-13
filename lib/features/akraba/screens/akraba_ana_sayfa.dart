@@ -109,7 +109,7 @@ class AkrabaAnaSayfa extends ConsumerWidget {
                         icon: const Icon(Icons.logout_rounded,
                             color: Color(0xFF444466), size: 28),
                         tooltip: 'Çıkış Yap',
-                        onPressed: () => _cikisYap(context),
+                        onPressed: () => _cikisYap(context, ref),
                       ),
                     ],
                   ),
@@ -254,7 +254,7 @@ class AkrabaAnaSayfa extends ConsumerWidget {
     );
   }
 
-  Future<void> _cikisYap(BuildContext context) async {
+  Future<void> _cikisYap(BuildContext context, WidgetRef ref) async {
     final onay = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -282,6 +282,11 @@ class AkrabaAnaSayfa extends ConsumerWidget {
 
     if (onay == true) {
       await AuthService.cikis();
+      // Yerel veri silindi: önbellekteki eski kod/isim yeni oturumda kullanılmasın
+      ref.invalidate(kullaniciIsmiProvider);
+      ref.invalidate(eslesmeKoduProvider);
+      ref.invalidate(akrabaYasliKodlariProvider);
+      ref.invalidate(akrabaBaglantiGecmisiProvider);
       if (context.mounted) {
         Navigator.pushAndRemoveUntil(
           context,

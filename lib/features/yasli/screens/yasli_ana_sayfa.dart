@@ -288,6 +288,11 @@ class _YasliAnaSayfaState extends ConsumerState<YasliAnaSayfa>
       await WebRtcService.ekranPaylasiminiTamamenDurdur();
       await FirebaseService.yasliVarlikTakibiDurdur();
       await AuthService.cikis();
+      // Yerel veri silindi: önbellekteki eski kodlar yeni eşleşmede sorgulanmasın
+      ref.invalidate(eslesmeKodlariListesiProvider);
+      ref.invalidate(akrabaIsimleriProvider);
+      ref.invalidate(akrabaHaritasiProvider);
+      ref.invalidate(baglantiGecmisiProvider);
       if (context.mounted) {
         Navigator.pushAndRemoveUntil(
           context,
