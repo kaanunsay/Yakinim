@@ -27,7 +27,7 @@ android {
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
-        targetSdk = 33  // flutter_webrtc MediaProjection uyumluluğu için (FGS zorunluluğu targetSdk≥34)
+        targetSdk = 35  // Play gereksinimi; MediaProjection FGS yaması packages/flutter_webrtc içinde
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
